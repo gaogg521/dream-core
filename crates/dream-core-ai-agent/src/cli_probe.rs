@@ -1,11 +1,8 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use dream_core_api_types::AgentMetadata;
-use dream_core_runtime::{Builder, resolve_command_path};
-#[cfg(test)]
-// Only touched by the unix-gated probe path/tests below.
-#[cfg(unix)]
-use std::path::PathBuf;
+use dream_core_runtime::{Builder, ManagedAcpToolId, offline_managed_acp_executable, resolve_command_path};
 
 /// Inline (startup) `--version` budget. Bounds backend readiness; agents that
 /// exceed it are NOT condemned — they go to the background recheck instead.
@@ -83,11 +80,29 @@ pub(crate) fn command_name(meta: &AgentMetadata) -> Option<&str> {
         .or(meta.command.as_deref())
 }
 
+/// The copy of claude / codex that ships inside the app's managed ACP adapter.
+///
+/// Sessions of the builtin rows run this executable, so a machine without the
+/// CLI on `$PATH` can still use them. A user-chosen command path is respected:
+/// when it is broken the row stays unavailable instead of silently switching.
+pub(crate) fn bundled_executable(meta: &AgentMetadata) -> Option<PathBuf> {
+    if meta.agent_source != dream_core_api_types::AgentSource::Builtin || meta.has_command_override {
+        return None;
+    }
+    let tool = ManagedAcpToolId::from_backend(meta.backend.as_deref()?)?;
+    offline_managed_acp_executable(tool)
+}
+
 pub(crate) async fn validate_with_budget(meta: &AgentMetadata, budget: Duration) -> Result<ProbeSuccess, ProbeFailure> {
     let command = command_name(meta).ok_or(ProbeFailure::NoCommand)?;
-    let path = resolve_command_path(command).ok_or_else(|| ProbeFailure::CommandNotFound {
-        command: command.to_owned(),
-    })?;
+    let Some(path) = resolve_command_path(command) else {
+        if bundled_executable(meta).is_some() {
+            return Ok(shipped_copy_success());
+        }
+        return Err(ProbeFailure::CommandNotFound {
+            command: command.to_owned(),
+        });
+    };
     if meta.agent_source == dream_core_api_types::AgentSource::Builtin
         && meta.agent_source_info.bridge_binary.as_deref() == Some("npx")
         && let Some(backend) = meta.backend.as_deref()
@@ -103,7 +118,23 @@ pub(crate) async fn validate_with_budget(meta: &AgentMetadata, budget: Duration)
             reported_version: None,
         });
     }
-    validate_version_with_timeout(&path, budget).await
+    match validate_version_with_timeout(&path, budget).await {
+        // A broken install does not take the agent down: sessions fall back to
+        // the shipped copy.
+        Err(_) if bundled_executable(meta).is_some() => Ok(shipped_copy_success()),
+        outcome => outcome,
+    }
+}
+
+/// No version is reported for the shipped copy: its files were checked when it
+/// was located, and it is the build this app was released with, so there is no
+/// drift to warn about.
+fn shipped_copy_success() -> ProbeSuccess {
+    ProbeSuccess {
+        duration_ms: 0,
+        version_checked: false,
+        reported_version: None,
+    }
 }
 
 // Only the unix-gated probe tests call this.
@@ -114,6 +145,14 @@ async fn resolve_and_validate_command(command: &str) -> Result<PathBuf, ProbeFai
     })?;
     validate_version_with_timeout(&path, CLI_VERSION_TIMEOUT).await?;
     Ok(path)
+}
+
+/// The first line of `<path> --version`, or `None` when it fails or hangs.
+pub(crate) async fn reported_version(path: &std::path::Path) -> Option<String> {
+    validate_version_with_timeout(path, CLI_VERSION_TIMEOUT)
+        .await
+        .ok()?
+        .reported_version
 }
 
 async fn validate_version_with_timeout(path: &std::path::Path, budget: Duration) -> Result<ProbeSuccess, ProbeFailure> {

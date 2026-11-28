@@ -120,6 +120,21 @@ pub async fn ensure_managed_acp_tool_with_reporter(
     Err(report_failure(unavailable_error(tool, &root), reporter))
 }
 
+/// The native CLI inside an adapter that is usable without downloading anything:
+/// already activated in the runtime cache, or shipped with the app.
+pub fn offline_managed_acp_executable(tool: ManagedAcpToolId) -> Option<PathBuf> {
+    let spec = platform_spec().ok()?;
+    let cached = tool_root(tool, spec).ok();
+    let shipped = managed_resources::acp_tool_sources(tool.slug(), tool.version(), spec.manifest_key)
+        .into_iter()
+        .map(|source| source.root);
+
+    cached.into_iter().chain(shipped).find_map(|root| {
+        validate_tool_root(tool, &root, None).ok()?;
+        Some(root.join(platform_binary_relative_path(tool, spec).ok()?))
+    })
+}
+
 pub async fn prepare_managed_acp_tool_to_root(
     tool: ManagedAcpToolId,
     root: &Path,
@@ -1225,6 +1240,42 @@ mod tests {
             update.phase == ManagedAcpToolProgressPhase::Failed
                 && update.failure_kind == Some(ManagedAcpToolFailureKind::BundledResourceMissing)
         }));
+    }
+
+    #[test]
+    fn offline_executable_is_found_only_in_a_complete_shipped_adapter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled_root = tmp.path().join("bundled");
+        if !crate::test_support::run_in_env_child(
+            "acp_tool_runtime::tests::offline_executable_is_found_only_in_a_complete_shipped_adapter",
+            |command| {
+                command.env("ONE_BUNDLED_MANAGED_RESOURCES", &bundled_root);
+            },
+        ) {
+            return;
+        }
+
+        crate::cache::init(tmp.path().join("data"));
+        managed_resources::set_managed_resources_mode(managed_resources::ManagedResourcesMode::Bundled);
+        let tool = ManagedAcpToolId::ClaudeAgentAcp;
+        let spec = platform_spec().unwrap();
+        let bundled_root = PathBuf::from(std::env::var_os("ONE_BUNDLED_MANAGED_RESOURCES").unwrap());
+        let root = bundled_root
+            .join("acp")
+            .join(tool.slug())
+            .join(tool.version())
+            .join(spec.manifest_key);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("entry.js"), "").unwrap();
+        std::fs::write(root.join("manifest.json"), br#"{"entrypoint":"entry.js"}"#).unwrap();
+
+        assert_eq!(offline_managed_acp_executable(tool), None, "no native binary yet");
+
+        let binary = root.join(platform_binary_relative_path(tool, spec).unwrap());
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "").unwrap();
+
+        assert_eq!(offline_managed_acp_executable(tool), Some(binary));
     }
 
     #[test]

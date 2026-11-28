@@ -901,6 +901,8 @@ fn decode_row(
         }
     }
 
+    forget_outdated_missing_cli_snapshot(&mut meta);
+
     let reason = match availability {
         AvailabilityProjection::Cached => apply_cached_availability(&mut meta),
         AvailabilityProjection::Probe => apply_probe_availability(&mut meta),
@@ -1024,6 +1026,28 @@ fn apply_cached_availability(meta: &mut AgentMetadata) -> Option<UnavailableReas
     }
     meta.available = true;
     None
+}
+
+/// Drop a stored "CLI not found" verdict once the shipped copy can serve the
+/// row. Without this, a user who ran a health check before the copy counted as
+/// installed would keep seeing the agent as missing.
+fn forget_outdated_missing_cli_snapshot(meta: &mut AgentMetadata) {
+    let says_missing = matches!(
+        meta.last_check_error_code.as_deref(),
+        Some("command_not_found" | "command_missing" | "primary_missing")
+    );
+    if !says_missing || !is_builtin_managed_agent(meta) || crate::cli_probe::bundled_executable(meta).is_none() {
+        return;
+    }
+    meta.last_check_status = None;
+    meta.last_check_kind = None;
+    meta.last_check_error_code = None;
+    meta.last_check_error_message = None;
+    meta.last_check_guidance = None;
+    meta.last_check_latency_ms = None;
+    meta.last_check_at = None;
+    meta.last_success_at = None;
+    meta.last_failure_at = None;
 }
 
 fn is_builtin_managed_agent(meta: &AgentMetadata) -> bool {
@@ -1227,6 +1251,11 @@ fn derive_management_status(meta: &AgentMetadata, reason: Option<&UnavailableRea
     match meta.last_check_status {
         Some(AgentSnapshotCheckStatus::Offline) => AgentManagementStatus::Offline,
         Some(AgentSnapshotCheckStatus::Online) => AgentManagementStatus::Online,
+        // The builtin claude/codex check is "is there an executable", which
+        // availability has already answered, so nobody has to press "test
+        // connection" before they can pick one. A failed session still marks
+        // the row offline.
+        None if is_builtin_managed_agent(meta) => AgentManagementStatus::Online,
         None => AgentManagementStatus::Unchecked,
     }
 }
@@ -1542,15 +1571,15 @@ fn probe_resolved_command(meta: &AgentMetadata) -> Result<PathBuf, UnavailableRe
         return Err(UnavailableReason::Disabled);
     }
 
-    // Builtin claude/codex run as direct CLIs now: availability is a PATH-only
-    // probe of the primary command (packaged app ships the binary, but PATH
-    // presence is our proxy for "user installed + authenticated" — see
-    // managed_cli / cli_probe). No node/ACP-tool preparation is involved.
+    // Builtin claude/codex are available when the CLI is on `$PATH`, or when
+    // the app ships its own copy. Nothing is downloaded or prepared here.
     if is_builtin_managed_agent(meta) {
         let primary = crate::cli_probe::command_name(meta).ok_or(UnavailableReason::NoCommand)?;
-        return probe_command_candidate(primary).ok_or_else(|| UnavailableReason::PrimaryMissing {
-            binary: primary.to_owned(),
-        });
+        return probe_command_candidate(primary)
+            .or_else(|| crate::cli_probe::bundled_executable(meta))
+            .ok_or_else(|| UnavailableReason::PrimaryMissing {
+                binary: primary.to_owned(),
+            });
     }
 
     let Some(cmd) = meta.command.as_deref().filter(|s| !s.is_empty()) else {

@@ -19,6 +19,7 @@ pub struct WorkspaceInfo {
 /// `AcpAgentManager` reads from this but never mutates it. By front-loading
 /// the decision logic (which MCP servers to inject, what preset context to
 /// compose) we keep the manager focused on execution + state.
+#[derive(Clone)]
 pub struct AcpSessionParams {
     pub conversation_id: String,
     pub user_id: String,

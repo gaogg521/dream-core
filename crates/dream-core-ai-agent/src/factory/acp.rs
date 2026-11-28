@@ -5,21 +5,22 @@ use crate::capability::image_input::resolve_image_input_capability;
 use crate::capability::vision_delegate::{AcpVisionPolicy, resolve_vision_delegate};
 use crate::error::AgentError;
 use crate::factory::AgentFactoryDeps;
-use crate::factory::acp_assembler::{WorkspaceInfo, assemble_acp_params};
+use crate::factory::acp_assembler::{AcpSessionParams, WorkspaceInfo, assemble_acp_params};
 use crate::factory::acp_launch_policy::{AcpLaunchPolicyInput, apply_acp_launch_policy};
 use crate::factory::context::FactoryContext;
 use crate::factory::dream_engine::{
     map_dream_engine_provider, resolve_dream_engine_url_and_compat_with_mode, resolve_model_compat_overrides,
 };
+use crate::factory::native_cli;
 use crate::factory::session_mcp::load_session_mcp_rows;
-use crate::manager::acp::{AcpAgentManager, CatalogForwarder};
+use crate::manager::acp::{AcpAgentManager, AcpSessionEvent, CatalogForwarder};
 use crate::registry::AgentRegistry;
 use crate::session_context::AcpSessionBuildContext;
 use agent_client_protocol::schema::v1::{
     EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
 };
 use dream_core_api_types::{AgentMetadata, SessionMcpServer, SessionMcpTransport, is_team_mcp_server_name};
-use dream_core_common::CommandSpec;
+use dream_core_common::{CommandSpec, ErrorChain};
 use dream_core_db::IMcpServerRepository;
 use dream_core_db::models::McpServerRow;
 use dream_core_mcp::media_workspace::{media_conversation_env, media_workspace_env};
@@ -29,6 +30,7 @@ use dream_core_runtime::{
     ensure_runtime_command_with_reporter, resolve_command_path,
 };
 use std::collections::HashMap;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::runtime_status::{conversation_acp_tool_runtime_reporter, conversation_runtime_reporter};
@@ -422,6 +424,10 @@ pub(super) async fn build(
         deps.broadcaster.clone(),
     )
     .await?;
+    let user_cli = native_cli::select(&meta).await;
+    if let Some(user_cli) = &user_cli {
+        command_spec.env.push(user_cli.env.clone());
+    }
     let codex_bridge_config = match deps.codex_bridge_config_repo.as_ref() {
         Some(repo) => repo.get().await.unwrap_or_else(|error| {
             warn!(error = %error, "codex-bridge: config lookup failed; launching Codex without it");
@@ -563,6 +569,61 @@ pub(super) async fn build(
         .await,
     );
 
+    let first = start_session(
+        &deps,
+        Arc::clone(&params),
+        &ctx.user_id,
+        build_context.session_id.clone(),
+        team_mcp_ids.clone(),
+    )
+    .await;
+    let (arc, domain_rx) = match (first, user_cli.and_then(|cli| Some((cli.env.name, cli.replaceable?)))) {
+        (Ok(started), _) => started,
+        (Err(error), Some((env_key, install))) => {
+            warn!(
+                conversation_id = %params.conversation_id,
+                error = %ErrorChain(&error),
+                "the installed CLI could not start a session; retrying with the shipped copy"
+            );
+            let mut shipped = (*params).clone();
+            shipped.command_spec.env.retain(|entry| entry.name != env_key);
+            let started = start_session(
+                &deps,
+                Arc::new(shipped),
+                &ctx.user_id,
+                build_context.session_id,
+                team_mcp_ids,
+            )
+            .await
+            // Both failed, so the install is not shown to be at fault: report
+            // what went wrong first.
+            .map_err(|_| error)?;
+            native_cli::distrust(install);
+            started
+        }
+        (Err(error), None) => return Err(error),
+    };
+
+    let instance = AgentInstance::Acp(Arc::clone(&arc));
+
+    // Hand the service the domain event receiver so it can
+    // persist user intent changes without reverse-engineering
+    // them from CLI observations.
+    deps.acp_agent_service
+        .attach(ctx.user_id, ctx.conversation_id, domain_rx)
+        .await;
+
+    Ok(instance)
+}
+
+/// Spawn the adapter and open its session, leaving no process behind on failure.
+async fn start_session(
+    deps: &AgentFactoryDeps,
+    params: Arc<AcpSessionParams>,
+    user_id: &str,
+    session_id: Option<String>,
+    team_mcp_ids: std::collections::HashSet<String>,
+) -> Result<(Arc<AcpAgentManager>, mpsc::Receiver<AcpSessionEvent>), AgentError> {
     let skill_mgr = deps.skill_manager.clone();
     let catalog_tx = deps.agent_registry.catalog_sender();
 
@@ -579,7 +640,7 @@ pub(super) async fn build(
     arc.start_permission_handler();
     arc.start_session_event_tracker(notification_rx);
     CatalogForwarder::spawn(
-        ctx.user_id.clone(),
+        user_id.to_owned(),
         arc.agent_id().to_owned(),
         crate::IAgentTask::subscribe(arc.as_ref()),
         catalog_tx,
@@ -589,7 +650,7 @@ pub(super) async fn build(
     // inside `AcpAgentManager::new`. The CLI-assigned session id is still
     // loaded here so the first turn after a task rebuild takes the resume
     // path.
-    if let Some(sid) = build_context.session_id {
+    if let Some(sid) = session_id {
         arc.set_session_id(sid).await;
     }
 
@@ -597,18 +658,12 @@ pub(super) async fn build(
     // session/new (or claude-meta-resume / session/load) and the first
     // reconcile pass have completed. Matches dream factory behaviour:
     // the caller sees "warmed up" == "ready for PUT /mode | /model".
-    arc.warmup_session().await?;
+    if let Err(error) = arc.warmup_session().await {
+        arc.kill_and_wait(None).await;
+        return Err(error);
+    }
 
-    let instance = AgentInstance::Acp(Arc::clone(&arc));
-
-    // Hand the service the domain event receiver so it can
-    // persist user intent changes without reverse-engineering
-    // them from CLI observations.
-    deps.acp_agent_service
-        .attach(ctx.user_id, ctx.conversation_id, domain_rx)
-        .await;
-
-    Ok(instance)
+    Ok((arc, domain_rx))
 }
 
 pub(super) async fn resolve_catalog_metadata(
@@ -715,12 +770,13 @@ async fn resolve_builtin_managed_acp_command_spec(
 ) -> Result<CommandSpec, AgentError> {
     if let Some(primary) = meta.agent_source_info.binary_name.as_deref()
         && resolve_command_path(primary).is_none()
+        && crate::cli_probe::bundled_executable(meta).is_none()
     {
-        // Typed, not `bad_request`: this is the most common way a fresh install
-        // fails (claude/codex are NOT bundled — the user must have them on PATH),
-        // and a raw string reaches the user as untranslated English with no next
-        // step. `send_error` maps this to `UserAgentNotInstalled`, which already
-        // ships 13-language copy plus an "open agent settings" action.
+        // Typed, not `bad_request`: this build ships no copy of the CLI and the
+        // user has none on PATH, and a raw string reaches the user as
+        // untranslated English with no next step. `send_error` maps this to
+        // `UserAgentNotInstalled`, which already ships 13-language copy plus an
+        // "open agent settings" action.
         return Err(AgentError::AgentCliNotInstalled(meta.name.clone(), primary.to_owned()));
     }
 

@@ -216,13 +216,9 @@ async fn run_probe(
         // the user is explicitly waiting and large Node CLIs load slowly.
         match crate::cli_probe::validate_with_budget(meta, crate::cli_probe::CLI_VERSION_RECHECK_TIMEOUT).await {
             Ok(success) => {
-                // Every direct-CLI backend runs the user's own install, so the
-                // installed version is out of our hands for all of them. claude
-                // and codex were exempt only while the app bundled a pinned
-                // copy of each; that bundling is gone, so they get the same
-                // check agy always had. The probe already ran `--version` for
-                // the integrity check and used to discard the output, so this
-                // costs no extra process.
+                // A session may run the user's own install, whose version is
+                // out of our hands. The probe already ran `--version` for the
+                // integrity check, so reporting it costs no extra process.
                 //
                 // Reported HERE and not only mid-conversation: this is where the
                 // user is deciding whether to rely on the agent, and the
@@ -232,6 +228,11 @@ async fn run_probe(
                         .reported_version
                         .as_deref()
                         .and_then(|reported| dream_core_session::version_drift(cli, reported))
+                        // An install older than the shipped copy is not the one
+                        // sessions run, so warning about its age would mislead.
+                        .filter(|drift| {
+                            drift.code != "version_drift_older" || crate::cli_probe::bundled_executable(meta).is_none()
+                        })
                 });
                 match drift {
                     // Status stays ONLINE — the agent works. The code rides the
