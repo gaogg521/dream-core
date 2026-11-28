@@ -1,5 +1,14 @@
 use crate::protocol::error::AcpError;
 
+/// The wording of [`AgentError::AgentCliNotInstalled`], which is also what a
+/// failed session left in the agent's stored availability.
+const CLI_NOT_INSTALLED_PHRASE: &str = "to be installed and available on PATH";
+
+/// Whether a stored failure message came from [`AgentError::AgentCliNotInstalled`].
+pub(crate) fn is_cli_not_installed_message(message: &str) -> bool {
+    message.contains(CLI_NOT_INSTALLED_PHRASE)
+}
+
 /// Crate-owned error model for ai-agent business, runtime, and protocol
 /// orchestration code.
 #[derive(Debug, thiserror::Error)]

@@ -901,7 +901,7 @@ fn decode_row(
         }
     }
 
-    forget_outdated_missing_cli_snapshot(&mut meta);
+    forget_outdated_offline_snapshot(&mut meta);
 
     let reason = match availability {
         AvailabilityProjection::Cached => apply_cached_availability(&mut meta),
@@ -1028,15 +1028,14 @@ fn apply_cached_availability(meta: &mut AgentMetadata) -> Option<UnavailableReas
     None
 }
 
-/// Drop a stored "CLI not found" verdict once the shipped copy can serve the
-/// row. Without this, a user who ran a health check before the copy counted as
-/// installed would keep seeing the agent as missing.
-fn forget_outdated_missing_cli_snapshot(meta: &mut AgentMetadata) {
-    let says_missing = matches!(
-        meta.last_check_error_code.as_deref(),
-        Some("command_not_found" | "command_missing" | "primary_missing")
-    );
-    if !says_missing || !is_builtin_managed_agent(meta) || crate::cli_probe::bundled_executable(meta).is_none() {
+/// Drop a stored offline verdict that the shipped copy has made untrue, so
+/// someone who upgrades does not keep an agent greyed out until they think to
+/// test its connection.
+fn forget_outdated_offline_snapshot(meta: &mut AgentMetadata) {
+    if !is_builtin_managed_agent(meta)
+        || !offline_only_for_want_of_a_cli(meta)
+        || crate::cli_probe::bundled_executable(meta).is_none()
+    {
         return;
     }
     meta.last_check_status = None;
@@ -1048,6 +1047,19 @@ fn forget_outdated_missing_cli_snapshot(meta: &mut AgentMetadata) {
     meta.last_check_at = None;
     meta.last_success_at = None;
     meta.last_failure_at = None;
+}
+
+/// Whether a builtin claude/codex row is offline only because the user's own
+/// CLI could not be found or run. Every check outside a session asks nothing
+/// else; a session can also fail for reasons that still hold, such as a
+/// rejected key, so those verdicts stay.
+fn offline_only_for_want_of_a_cli(meta: &AgentMetadata) -> bool {
+    meta.last_check_status == Some(AgentSnapshotCheckStatus::Offline)
+        && (meta.last_check_kind != Some(AgentSnapshotCheckKind::Session)
+            || meta
+                .last_check_error_message
+                .as_deref()
+                .is_some_and(crate::error::is_cli_not_installed_message))
 }
 
 fn is_builtin_managed_agent(meta: &AgentMetadata) -> bool {

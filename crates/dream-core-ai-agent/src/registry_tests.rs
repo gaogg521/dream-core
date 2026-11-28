@@ -780,3 +780,66 @@ async fn background_recheck_marks_corrupted_install_offline() {
             .is_some_and(|message| message.contains("native binary missing"))
     );
 }
+
+#[test]
+fn only_missing_cli_verdicts_are_outdated_by_a_shipped_copy() {
+    use AgentSnapshotCheckKind::{Manual, Session, Startup};
+
+    let not_installed = AgentError::AgentCliNotInstalled("Claude Code".into(), "claude".into()).to_string();
+    let verdict = |status, kind, message: &str| {
+        let mut meta = offline_claude_row();
+        meta.last_check_status = Some(status);
+        meta.last_check_kind = Some(kind);
+        meta.last_check_error_message = Some(message.to_owned());
+        offline_only_for_want_of_a_cli(&meta)
+    };
+    use AgentSnapshotCheckStatus::{Offline, Online};
+
+    assert!(verdict(Offline, Manual, "`claude` not found on PATH"));
+    assert!(verdict(Offline, Startup, "failed to run `claude --version`"));
+    assert!(verdict(Offline, Session, &not_installed));
+    assert!(!verdict(Offline, Session, "API Error: 401 invalid key"));
+    assert!(!verdict(Online, Manual, ""));
+}
+
+fn offline_claude_row() -> AgentMetadata {
+    AgentMetadata {
+        id: "agent-claude".into(),
+        icon: None,
+        name: "Claude Code".into(),
+        name_i18n: None,
+        description: None,
+        description_i18n: None,
+        backend: Some("claude".into()),
+        agent_type: AgentType::Acp,
+        agent_source: AgentSource::Builtin,
+        agent_source_info: AgentSourceInfo {
+            binary_name: Some("claude".into()),
+            ..Default::default()
+        },
+        enabled: true,
+        available: true,
+        command: None,
+        resolved_command: None,
+        args: vec![],
+        env: vec![],
+        native_skills_dirs: None,
+        behavior_policy: BehaviorPolicy::default(),
+        yolo_id: None,
+        sort_order: 0,
+        team_capable: false,
+        last_check_status: None,
+        last_check_kind: None,
+        last_check_error_code: None,
+        last_check_error_message: None,
+        last_check_error_details: None,
+        last_check_guidance: None,
+        last_check_latency_ms: None,
+        last_check_at: None,
+        last_success_at: None,
+        last_failure_at: None,
+        handshake: AgentHandshake::default(),
+        has_command_override: false,
+        env_override_key_count: 0,
+    }
+}
