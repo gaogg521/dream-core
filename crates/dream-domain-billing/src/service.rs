@@ -6,6 +6,7 @@
 //! company row → not in the billing system (every check is permissive, seats
 //! uncounted, usage recorded with a NULL enterprise). This is the red line.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use dream_core_common::license::{
@@ -1607,7 +1608,14 @@ impl BillingService {
     /// Aggregate usage for a company since `since_ms`, grouped by user, model,
     /// channel, and day, plus grand totals.
     pub async fn usage_summary(&self, enterprise_id: &str, since_ms: i64) -> Result<UsageSummaryDto, BillingError> {
-        let by_user = self.buckets(enterprise_id, since_ms, "user_id").await?;
+        let mut by_user = self.buckets(enterprise_id, since_ms, "user_id").await?;
+        let mut departments = {
+            let ids: Vec<&str> = by_user.iter().map(|b| b.key.as_str()).collect();
+            self.user_departments(&ids).await
+        };
+        for bucket in &mut by_user {
+            bucket.department = departments.remove(&bucket.key);
+        }
         let by_model = self
             .buckets(enterprise_id, since_ms, "COALESCE(model, 'unknown')")
             .await?;
@@ -1691,8 +1699,112 @@ impl BillingService {
                 turns,
                 total_tokens,
                 estimated_cost_micros: cost,
+                department: None,
             })
             .collect())
+    }
+
+    /// The department each of `user_ids` is shown under on the reports: the
+    /// admin-managed department they are assigned to (full path, parent
+    /// first), else the directory path their SSO sign-in recorded. Read live —
+    /// unlike the `department_id` stamped on usage rows for budgets, a column
+    /// beside a person's name should say where they are now. A member of
+    /// several project groups is shown by their active one.
+    ///
+    /// Best-effort: these tables belong to the org and SSO planes, and a report
+    /// must still render when one of them cannot be read.
+    async fn user_departments(&self, user_ids: &[&str]) -> HashMap<String, String> {
+        /// Guards against a parent cycle in hand-edited data.
+        const MAX_DEPTH: usize = 16;
+        /// Stays well under every backend's bind-parameter limit.
+        const CHUNK: usize = 500;
+
+        let tree: HashMap<String, (Option<String>, String)> = self
+            .db
+            .fetch_all_as::<(String, Option<String>, String)>("SELECT id, parent_id, name FROM one_departments", &[])
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, parent, name)| (id, (parent, name)))
+            .collect();
+        let path_of = |id: &str| {
+            let mut names = Vec::new();
+            let mut next = Some(id);
+            while let Some((parent, name)) = next.and_then(|id| tree.get(id)) {
+                if names.len() == MAX_DEPTH {
+                    break;
+                }
+                names.push(name.as_str());
+                next = parent.as_deref();
+            }
+            names.reverse();
+            (!names.is_empty()).then(|| names.join(" / "))
+        };
+        let non_blank = |path: Option<String>| path.filter(|p| !p.trim().is_empty());
+
+        let mut found = HashMap::new();
+        for chunk in user_ids.chunks(CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let mut params = Vec::new();
+            for id in chunk {
+                params.push((*id).into());
+            }
+            let active: HashMap<String, String> = self
+                .db
+                .fetch_all_as::<(String, String)>(
+                    &format!("SELECT user_id, tenant_id FROM one_active_tenant WHERE user_id IN ({marks})"),
+                    &params,
+                )
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let mut memberships = self
+                .db
+                .fetch_all_as::<(String, String, Option<String>, Option<String>)>(
+                    &format!(
+                        "SELECT user_id, tenant_id, department_id, org_unit_path FROM one_user_org \
+                         WHERE user_id IN ({marks}) ORDER BY user_id, tenant_id"
+                    ),
+                    &params,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "usage report could not read member departments");
+                    Vec::new()
+                });
+            // Stable: the active group first, the others keep their order.
+            memberships.sort_by_key(|(user, tenant, ..)| active.get(user) != Some(tenant));
+            for (user, _, department_id, _) in &memberships {
+                if let Some(path) = department_id.as_deref().and_then(path_of) {
+                    found.entry(user.clone()).or_insert(path);
+                }
+            }
+            for (user, _, _, org_unit_path) in memberships {
+                if let Some(path) = non_blank(org_unit_path) {
+                    found.entry(user).or_insert(path);
+                }
+            }
+            // A company member who belongs to no project group still signed in
+            // through the directory.
+            let signed_in = self
+                .db
+                .fetch_all_as::<(String, Option<String>)>(
+                    &format!(
+                        "SELECT user_id, org_unit_path FROM one_sso_identities \
+                         WHERE user_id IN ({marks}) ORDER BY last_seen_at DESC"
+                    ),
+                    &params,
+                )
+                .await
+                .unwrap_or_default();
+            for (user, org_unit_path) in signed_in {
+                if let Some(path) = non_blank(org_unit_path) {
+                    found.entry(user).or_insert(path);
+                }
+            }
+        }
+        found
     }
 
     /// One page of raw `one_usage_events` rows (E5 "可观测" / LLM Trace) — the
@@ -2119,9 +2231,14 @@ impl BillingService {
             ),
         &db_params![scope.enterprise_id(), scope.tenant_bind(), scope.tenant_bind(), since_ms])
         .await?;
+        let mut departments = {
+            let ids: Vec<&str> = top_rows.iter().map(|(id, ..)| id.as_str()).collect();
+            self.user_departments(&ids).await
+        };
         let top_users = top_rows
             .into_iter()
             .map(|(user_id, total_tokens, cost)| TopUserDto {
+                department: departments.remove(&user_id),
                 user_id,
                 total_tokens,
                 estimated_cost_micros: cost,
@@ -3795,6 +3912,62 @@ mod tests {
         set_token_price(&svc, "ent1", "self-hosted", price(0.0), "admin")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_user_rankings_name_each_members_department() {
+        let (svc, pool) = service().await;
+        sqlx::raw_sql(
+            "ALTER TABLE one_user_org ADD COLUMN org_unit_path TEXT;
+             CREATE TABLE one_departments (id TEXT PRIMARY KEY, parent_id TEXT, name TEXT NOT NULL);
+             CREATE TABLE one_sso_identities (user_id TEXT NOT NULL, org_unit_path TEXT, last_seen_at INTEGER NOT NULL);
+             INSERT INTO one_departments VALUES ('root', NULL, '研发中心'), ('sec', 'root', '信息安全部'), ('loop', 'loop', '环');
+             INSERT INTO one_enterprise_members (user_id, enterprise_id, role, joined_at, updated_at) VALUES
+                 ('tree', 'ent', 'member', 0, 0), ('directory', 'ent', 'member', 0, 0), ('sso', 'ent', 'member', 0, 0),
+                 ('nobody', 'ent', 'member', 0, 0), ('two', 'ent', 'member', 0, 0), ('cycle', 'ent', 'member', 0, 0);
+             INSERT INTO one_user_org (user_id, tenant_id, department_id, org_unit_path) VALUES
+                 ('tree', 't1', 'sec', '公司 / 旧路径'),
+                 ('directory', 't1', NULL, '公司 / 安全中心'),
+                 ('nobody', 't1', 'deleted-dept', '  '),
+                 ('two', 't1', NULL, '公司 / 甲组'),
+                 ('two', 't2', NULL, '公司 / 乙组'),
+                 ('cycle', 't1', 'loop', NULL);
+             INSERT INTO one_active_tenant VALUES ('two', 't2');
+             INSERT INTO one_sso_identities VALUES ('sso', '公司 / 旧部门', 1), ('sso', '公司 / 新部门', 2);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for user in ["tree", "directory", "sso", "nobody", "two", "cycle"] {
+            svc.record_turn(user, None, Some("claude-opus-4-8"), None, Some(10), Some(10))
+                .await
+                .unwrap();
+        }
+
+        let summary = svc.usage_summary("ent", 0).await.unwrap();
+        let department = |user: &str| {
+            let bucket = summary.by_user.iter().find(|b| b.key == user).unwrap();
+            bucket.department.clone()
+        };
+        assert_eq!(department("tree").as_deref(), Some("研发中心 / 信息安全部"));
+        assert_eq!(department("directory").as_deref(), Some("公司 / 安全中心"));
+        assert_eq!(department("sso").as_deref(), Some("公司 / 新部门"));
+        assert_eq!(department("two").as_deref(), Some("公司 / 乙组"));
+        assert_eq!(department("nobody"), None);
+        assert_eq!(department("cycle").unwrap().split(" / ").count(), 16);
+        assert!(
+            summary.by_model.iter().all(|b| b.department.is_none()),
+            "only people have departments"
+        );
+
+        let wire = serde_json::to_value(&summary).unwrap();
+        let rows = wire["byUser"].as_array().unwrap();
+        let nobody = rows.iter().find(|r| r["key"] == "nobody").unwrap();
+        assert!(nobody.get("department").is_none());
+
+        let report = svc.enterprise_report(&company("ent"), 0).await.unwrap();
+        let top = report.top_users.iter().find(|u| u.user_id == "tree").unwrap();
+        assert_eq!(top.department.as_deref(), Some("研发中心 / 信息安全部"));
     }
 
     #[tokio::test]

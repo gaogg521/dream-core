@@ -266,9 +266,9 @@ pub struct UsageTap {
     output_tokens: Option<i64>,
     cache_read_tokens: Option<i64>,
     cache_write_tokens: Option<i64>,
-    /// The captured input count came from a field that INCLUDES cache hits
+    /// The captured input count came from a field that INCLUDES cache traffic
     /// (OpenAI `prompt_tokens`, Responses API `input_tokens`), so `finish`
-    /// must subtract `cache_read_tokens` to get fresh input.
+    /// must subtract cache reads and writes to get fresh input.
     input_includes_cache: bool,
     request_id: Option<String>,
     /// The stream errored mid-flight — never record a partial call.
@@ -367,9 +367,10 @@ impl UsageTap {
         if model.is_none() && self.input_tokens.is_none() && self.output_tokens.is_none() {
             return;
         }
-        let input_tokens = match (self.input_tokens, self.cache_read_tokens) {
-            (Some(input), Some(cached)) if self.input_includes_cache => Some((input - cached).max(0)),
-            (input, _) => input,
+        let cached = self.cache_read_tokens.unwrap_or(0) + self.cache_write_tokens.unwrap_or(0);
+        let input_tokens = match self.input_tokens {
+            Some(input) if self.input_includes_cache => Some((input - cached).max(0)),
+            input => input,
         };
         context.recorder.record_proxy_usage(ProxyUsageEvent {
             user_id: context.user_id,
@@ -523,17 +524,56 @@ impl UsageTap {
             .or_else(|| usage.get("cache_read_input_tokens").and_then(serde_json::Value::as_i64))
             .or_else(|| usage.get("cached_tokens").and_then(serde_json::Value::as_i64))
             .or_else(|| usage.get("cache_read_tokens").and_then(serde_json::Value::as_i64));
+        // Cache writes: Anthropic names them at the top level; OpenAI-compatible
+        // vendors nest them (OpenRouter, Moonshot, DashScope, LiteLLM), and so
+        // does the Responses API.
+        let nested = |key: &str, field: &str| {
+            usage
+                .get(key)
+                .and_then(|d| d.get(field))
+                .and_then(serde_json::Value::as_i64)
+        };
         let cache_write = usage
             .get("cache_creation_input_tokens")
             .and_then(serde_json::Value::as_i64)
-            .or_else(|| usage.get("cache_write_tokens").and_then(serde_json::Value::as_i64));
+            .or_else(|| usage.get("cache_write_tokens").and_then(serde_json::Value::as_i64))
+            .or_else(|| nested("prompt_tokens_details", "cache_write_tokens"))
+            .or_else(|| nested("prompt_tokens_details", "cache_creation_tokens"))
+            .or_else(|| nested("prompt_tokens_details", "cache_creation_input_tokens"))
+            .or_else(|| nested("input_tokens_details", "cache_write_tokens"));
         if cache_read.is_some() {
             self.cache_read_tokens = cache_read;
         }
         if cache_write.is_some() {
             self.cache_write_tokens = cache_write;
+        } else if let Some((written, real_output)) =
+            cache_write_folded_into_completion(usage, self.cache_read_tokens.unwrap_or(0))
+        {
+            self.cache_write_tokens = Some(written);
+            self.output_tokens = Some(real_output);
         }
     }
+}
+
+/// Recovers `(cache_write, output)` from a `usage` block that counts cache
+/// writes as completion tokens — the same rule dream-engine applies to the
+/// desktop client's own calls, observed on a LiteLLM gateway serving Claude:
+/// `prompt 9462, completion 9493, total 9494`, with the next call reading
+/// exactly 9461 tokens from cache. `completion_tokens` is part of the total by
+/// definition, so the excess over `total - prompt` is not output.
+///
+/// Left alone when the excess does not fit in the uncached prompt, or equals
+/// the cache read (a total that merely leaves cached tokens out).
+fn cache_write_folded_into_completion(
+    usage: &serde_json::Map<String, serde_json::Value>,
+    cache_read: i64,
+) -> Option<(i64, i64)> {
+    let field = |key: &str| usage.get(key).and_then(serde_json::Value::as_i64);
+    let prompt = field("prompt_tokens")?;
+    let real_output = field("total_tokens")?.checked_sub(prompt)?;
+    let excess = field("completion_tokens")?.checked_sub(real_output)?;
+    let fits = real_output >= 0 && excess > 0 && excess != cache_read && excess <= prompt - cache_read;
+    fits.then_some((excess, real_output))
 }
 
 /// First frame boundary in `buf`, as `(frame_end, resume_at)` — the index of
@@ -799,6 +839,67 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].cache_read_tokens, Some(300));
         assert_eq!(events[0].input_tokens, Some(200));
+    }
+
+    /// A nested write count is part of `prompt_tokens`, so it must come out of
+    /// fresh input as well — otherwise it is costed twice.
+    #[test]
+    fn nested_cache_write_tokens_are_captured_and_split_out_of_prompt_tokens() {
+        let recorder = sink();
+        let mut tap = make_tap(&recorder, "application/json", true);
+        tap.absorb(
+            br#"{"model":"kimi-latest","usage":{"prompt_tokens":6122,"completion_tokens":38,"total_tokens":6160,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":5888}}}"#,
+        );
+        tap.finish();
+
+        let events = recorded(&recorder);
+        assert_eq!(events[0].cache_write_tokens, Some(5888));
+        assert_eq!(events[0].input_tokens, Some(234));
+        assert_eq!(events[0].output_tokens, Some(38));
+    }
+
+    #[test]
+    fn responses_api_cache_write_tokens_are_captured() {
+        let recorder = sink();
+        let mut tap = make_tap(&recorder, "text/event-stream", true);
+        tap.absorb(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-6\",\"usage\":{\"input_tokens\":6036,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":6033}}}}\n\n",
+        );
+        tap.finish();
+
+        let events = recorded(&recorder);
+        assert_eq!(events[0].cache_write_tokens, Some(6033));
+        assert_eq!(events[0].input_tokens, Some(3));
+    }
+
+    #[test]
+    fn cache_write_folded_into_completion_tokens_is_split_back_out() {
+        let recorder = sink();
+        let mut tap = make_tap(&recorder, "application/json", true);
+        tap.absorb(
+            br#"{"model":"claude-sonnet","usage":{"prompt_tokens":13978,"completion_tokens":4548,"total_tokens":14010,"prompt_tokens_details":{"cached_tokens":9461}}}"#,
+        );
+        tap.finish();
+
+        let events = recorded(&recorder);
+        assert_eq!(events[0].cache_read_tokens, Some(9461));
+        assert_eq!(events[0].cache_write_tokens, Some(4516));
+        assert_eq!(events[0].output_tokens, Some(32));
+        assert_eq!(events[0].input_tokens, Some(1));
+    }
+
+    #[test]
+    fn a_total_that_leaves_cached_tokens_out_is_not_rewritten() {
+        let recorder = sink();
+        let mut tap = make_tap(&recorder, "application/json", true);
+        tap.absorb(
+            br#"{"model":"m","usage":{"prompt_tokens":1000,"completion_tokens":700,"total_tokens":1100,"prompt_tokens_details":{"cached_tokens":600}}}"#,
+        );
+        tap.finish();
+
+        let events = recorded(&recorder);
+        assert_eq!(events[0].cache_write_tokens, None);
+        assert_eq!(events[0].output_tokens, Some(700));
     }
 
     /// Anthropic already reports fresh input; subtracting the cache read there

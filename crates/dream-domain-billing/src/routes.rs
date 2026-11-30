@@ -256,16 +256,22 @@ async fn billing_client_usage(
     if is_company_channel_report(body.channel_id.as_deref()) {
         return Ok(Json(ApiResponse::ok(())));
     }
+    // Cache traffic is part of what the call cost: an agent loop reads tens of
+    // times more from cache than it sends fresh, so leaving it out understated
+    // these members' spend by most of the bill.
     state
         .service
-        .record_turn(
-            &user.id,
-            body.conversation_id.as_deref(),
-            body.model.as_deref(),
-            body.channel_id.as_deref(),
-            body.input_tokens,
-            body.output_tokens,
-        )
+        .record_metered_turn(crate::service::MeteredTurn {
+            user_id: &user.id,
+            conversation_id: body.conversation_id.as_deref(),
+            model: body.model.as_deref(),
+            channel_id: body.channel_id.as_deref(),
+            input_tokens: body.input_tokens,
+            output_tokens: body.output_tokens,
+            cache_read_tokens: body.cache_read_tokens.unwrap_or(0),
+            cache_write_tokens: body.cache_write_tokens.unwrap_or(0),
+            requested_model: None,
+        })
         .await?;
     let user_ip = headers
         .get("x-forwarded-for")
@@ -1263,6 +1269,71 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&body).contains("PAYMENT_PROVIDER_UNAVAILABLE"));
+    }
+
+    /// A client report's cache traffic has to reach the cost, not only the
+    /// per-call trace: the usage ledger is what the user ranking, the cost
+    /// trend and the spend cap are computed from.
+    #[tokio::test]
+    async fn client_usage_costs_cache_traffic() {
+        use axum::{
+            Extension,
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrate::tests::one_enterprise_tables(&db).await;
+        crate::migrate::run_one_billing_migrations(&dream_core_db::DbPool::Sqlite(db.clone()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO one_enterprise_members (user_id, enterprise_id, role, joined_at, updated_at)              VALUES ('member', 'ent', 'member', 0, 0)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let service = std::sync::Arc::new(crate::service::BillingService::new(
+            dream_core_db::DbPool::Sqlite(db.clone()),
+            std::sync::Arc::new(crate::service::ManualBillingProvider),
+        ));
+        let router = super::one_billing_routes(crate::state::OneBillingRouterState::new(service));
+        let user = dream_core_auth::CurrentUser {
+            id: "member".into(),
+            username: "member".into(),
+            ..dream_core_auth::CurrentUser::local_default()
+        };
+        let body = r#"{"model":"deepseek-chat","channelId":"local1","inputTokens":1000,"outputTokens":2000,"cacheReadTokens":1000000,"cacheWriteTokens":4000}"#;
+        let response = router
+            .layer(Extension(user))
+            .oneshot(
+                Request::post("/api/one/billing/client-usage")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (total, cost): (i64, i64) =
+            sqlx::query_as("SELECT total_tokens, estimated_cost_micros FROM one_usage_events WHERE user_id = 'member'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(total, 3_000, "cache traffic is not extra volume");
+        // Built-in deepseek rate: 1000*0.5 + 2000*1.5 + 1000000*0.05 + 4000*0.5.
+        assert_eq!(cost, 55_500);
+        let (read, write): (i64, i64) =
+            sqlx::query_as("SELECT cache_read_tokens, cache_write_tokens FROM one_llm_calls WHERE user_id = 'member'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!((read, write), (1_000_000, 4_000));
     }
 
     /// The dedup contract of P2-1, pinned: only the `prov_chan_` prefix (the

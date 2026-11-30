@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use dream_core_api_types::{
@@ -292,6 +292,9 @@ pub struct DreamEngineAgentManager {
     /// The engine's mid-run inbox, held outside `engine` so a message can be
     /// handed to a running turn without waiting for the lock the turn holds.
     pending_input: PendingInput,
+    /// Session token totals already handed to the host, so each turn's usage
+    /// frame can say what that turn alone spent.
+    reported_usage: StdMutex<TokenUsage>,
 }
 
 impl Drop for DreamEngineAgentManager {
@@ -614,6 +617,11 @@ impl DreamEngineAgentManager {
         }
 
         let is_resume = resume_session.is_some();
+        // What a resumed session already spent was reported when it was spent.
+        let reported_usage = resume_session
+            .as_ref()
+            .map(|session| session.total_usage.clone())
+            .unwrap_or_default();
         let provider_label = config.provider_label.clone();
 
         // A conversation running in a directory the app provisioned for it has no project of its own,
@@ -704,6 +712,7 @@ impl DreamEngineAgentManager {
             cancel_notify: Arc::new(Notify::new()),
             turn_finished_notify: Arc::new(Notify::new()),
             pending_input,
+            reported_usage: StdMutex::new(reported_usage),
         })
     }
 
@@ -776,17 +785,49 @@ impl DreamEngineAgentManager {
     }
 }
 
-/// Build the usage frame for one finished dream turn. Pure (FCIS core).
+/// What the session has spent since the totals in `reported`. The engine only
+/// keeps running totals; anything that bills per turn needs the difference.
+pub(crate) fn usage_since(total: &TokenUsage, reported: &TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: total.input_tokens.saturating_sub(reported.input_tokens),
+        output_tokens: total.output_tokens.saturating_sub(reported.output_tokens),
+        cache_creation_tokens: total
+            .cache_creation_tokens
+            .saturating_sub(reported.cache_creation_tokens),
+        cache_read_tokens: total.cache_read_tokens.saturating_sub(reported.cache_read_tokens),
+    }
+}
+
+/// Token counts in the renderer's terms.
 ///
 /// ⚠️ **The two `input_tokens` mean opposite things.** The engine's
 /// `TokenUsage::input_tokens` is the FULL provider input — cache reads and cache
-/// writes included (see its doc comment). The renderer's breakdown field of the
-/// same name means the input that cache did NOT cover, because that is what
-/// makes its cache hit-rate (`cached_read / (cached_read + input)`) mean
-/// anything. Passing the engine's number through unchanged double-counts the
-/// cached tokens and reports a hit rate far below the truth, so the cached parts
-/// are subtracted here — the single reason this function is not a one-line
-/// `json!`.
+/// writes included (see its doc comment). The renderer's field of the same name
+/// means the input that cache did NOT cover, because that is what makes its
+/// cache hit-rate (`cached_read / (cached_read + input)`) mean anything. Passing
+/// the engine's number through unchanged double-counts the cached tokens and
+/// reports a hit rate far below the truth, so the cached parts are subtracted.
+fn usage_breakdown(usage: &TokenUsage) -> Value {
+    // Saturating: a provider reporting cache figures larger than its own input
+    // total would otherwise underflow into a huge number. Clamping to zero reads
+    // as "all of it came from cache", the truthful reading of that report.
+    let fresh_input = usage
+        .input_tokens
+        .saturating_sub(usage.cache_read_tokens)
+        .saturating_sub(usage.cache_creation_tokens);
+
+    serde_json::json!({
+        "input_tokens": fresh_input,
+        "output_tokens": usage.output_tokens,
+        "cached_read_tokens": usage.cache_read_tokens,
+        "cached_write_tokens": usage.cache_creation_tokens,
+    })
+}
+
+/// Build the usage frame for one finished dream turn. Pure (FCIS core).
+///
+/// `usage` is the engine's running total for the **session**, which is what
+/// `_meta` shows; the caller adds `_meta.turn` for this turn's own share.
 ///
 /// `used` is context occupancy rather than the turn's own total: the indicator
 /// answers "how much of the window is gone", and a per-turn sum would reset with
@@ -806,24 +847,28 @@ pub(crate) fn build_turn_usage_frame(context_usage: u64, context_window: u64, us
         });
     };
 
-    // Saturating: a provider reporting cache figures larger than its own input
-    // total would otherwise underflow into a huge number. Clamping to zero reads
-    // as "all of it came from cache", the truthful reading of that report.
-    let fresh_input = usage
-        .input_tokens
-        .saturating_sub(usage.cache_read_tokens)
-        .saturating_sub(usage.cache_creation_tokens);
-
     serde_json::json!({
         "used": context_usage,
         "size": context_window,
-        "_meta": {
-            "input_tokens": fresh_input,
-            "output_tokens": usage.output_tokens,
-            "cached_read_tokens": usage.cache_read_tokens,
-            "cached_write_tokens": usage.cache_creation_tokens,
-        },
+        "_meta": usage_breakdown(usage),
     })
+}
+
+/// The end-of-turn frame: [`build_turn_usage_frame`] plus `_meta.turn`, the
+/// share of the totals not yet reported. `reported` advances to the new totals,
+/// so a turn that ended without a result is picked up by the next one.
+pub(crate) fn build_turn_end_usage_frame(
+    context_usage: u64,
+    context_window: u64,
+    total: Option<&TokenUsage>,
+    reported: &mut TokenUsage,
+) -> Value {
+    let mut frame = build_turn_usage_frame(context_usage, context_window, total);
+    if let Some(total) = total {
+        frame["_meta"]["turn"] = usage_breakdown(&usage_since(total, reported));
+        *reported = total.clone();
+    }
+    frame
 }
 
 #[async_trait::async_trait]
@@ -1092,7 +1137,10 @@ impl DreamEngineAgentManager {
     fn emit_turn_usage(&self, engine: &AgentEngine, result: Option<&AgentResult>) {
         let status = engine.context_status();
         let usage = result.map(|r| &r.usage);
-        let frame = build_turn_usage_frame(status.context_usage, status.context_window, usage);
+        let frame = {
+            let mut reported = self.reported_usage.lock().unwrap_or_else(PoisonError::into_inner);
+            build_turn_end_usage_frame(status.context_usage, status.context_window, usage, &mut reported)
+        };
 
         debug!(
             conversation_id = %self.runtime.conversation_id(),

@@ -141,6 +141,10 @@ pub struct UsageBucketDto {
     pub turns: i64,
     pub total_tokens: i64,
     pub estimated_cost_micros: i64,
+    /// The member's current department, set on the by-user buckets only and
+    /// absent when nothing records one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
 }
 
 /// Usage dashboard payload for a company over a time range.
@@ -303,6 +307,9 @@ pub struct TopUserDto {
     pub user_id: String,
     pub total_tokens: i64,
     pub estimated_cost_micros: i64,
+    /// Same value as [`UsageBucketDto::department`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
 }
 
 /// P1-3 enterprise report: the §1 metric list that is NOT already covered by

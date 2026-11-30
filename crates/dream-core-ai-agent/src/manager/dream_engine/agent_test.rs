@@ -547,6 +547,56 @@ mod turn_usage_frame {
         assert_eq!(frame["size"], 1_000_000);
     }
 
+    /// The engine's totals only grow over a session. Billing each turn with the
+    /// totals counted every earlier turn again, so thirteen turns read as half a
+    /// billion cached tokens on the company's report.
+    #[test]
+    fn each_turn_carries_only_what_it_spent_while_the_totals_stay_cumulative() {
+        let mut reported = usage(0, 0, 0, 0);
+        // Captured from two live turns of one conversation.
+        let first = build_turn_end_usage_frame(1, 2, Some(&usage(16_417, 4, 0, 16_413)), &mut reported);
+        let second = build_turn_end_usage_frame(1, 2, Some(&usage(32_856, 8, 16_413, 16_435)), &mut reported);
+
+        assert_eq!(first["_meta"]["turn"]["input_tokens"], 4);
+        assert_eq!(first["_meta"]["turn"]["cached_write_tokens"], 16_413);
+        assert_eq!(second["_meta"]["turn"]["output_tokens"], 4);
+        assert_eq!(second["_meta"]["turn"]["cached_read_tokens"], 16_413);
+        assert_eq!(second["_meta"]["turn"]["cached_write_tokens"], 22);
+        assert_eq!(second["_meta"]["turn"]["input_tokens"], 4);
+        assert_eq!(
+            second["_meta"]["output_tokens"], 8,
+            "the indicator keeps the session totals"
+        );
+    }
+
+    /// A resumed session starts from what it had already spent.
+    #[test]
+    fn a_resumed_session_does_not_report_its_history_again() {
+        let mut reported = usage(1_000_000, 5_000, 900_000, 0);
+        let frame = build_turn_end_usage_frame(1, 2, Some(&usage(1_000_900, 5_010, 900_800, 0)), &mut reported);
+        assert_eq!(frame["_meta"]["turn"]["input_tokens"], 100);
+        assert_eq!(frame["_meta"]["turn"]["output_tokens"], 10);
+        assert_eq!(frame["_meta"]["turn"]["cached_read_tokens"], 800);
+    }
+
+    /// A turn without a result reports nothing and loses nothing.
+    #[test]
+    fn a_turn_without_a_result_is_billed_with_the_next_one() {
+        let mut reported = usage(100, 10, 0, 0);
+        let stopped = build_turn_end_usage_frame(1, 2, None, &mut reported);
+        assert!(stopped.get("_meta").is_none());
+        let next = build_turn_end_usage_frame(1, 2, Some(&usage(700, 60, 0, 0)), &mut reported);
+        assert_eq!(next["_meta"]["turn"]["input_tokens"], 600);
+        assert_eq!(next["_meta"]["turn"]["output_tokens"], 50);
+    }
+
+    /// A frame sent while the turn is still running has no per-turn share.
+    #[test]
+    fn a_progress_frame_has_no_turn_share() {
+        let frame = build_turn_usage_frame(1, 2, Some(&usage(100, 50, 0, 0)));
+        assert!(frame["_meta"].get("turn").is_none());
+    }
+
     /// 0 is the renderer's own encoding for "window unknown" — it then shows the
     /// raw count instead of a percentage against a guessed denominator.
     #[test]
