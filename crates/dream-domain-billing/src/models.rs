@@ -147,6 +147,27 @@ pub struct UsageBucketDto {
     pub department: Option<String>,
 }
 
+/// One member's usage of one model through one channel: the detail the
+/// per-dimension buckets are rolled up from, so a report can show them in one
+/// table.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBreakdownDto {
+    pub user_id: String,
+    /// The member's current department, absent when nothing records one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+    /// `"unknown"` when the row recorded no model.
+    pub model: String,
+    /// Raw `providers.id`, as in `by_channel`; `"unknown"` when absent.
+    pub channel: String,
+    pub turns: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+    pub estimated_cost_micros: i64,
+}
+
 /// Usage dashboard payload for a company over a time range.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,6 +187,11 @@ pub struct UsageSummaryDto {
     pub by_day: Vec<UsageBucketDto>,
     /// Bucket key `"unassigned"` covers members with no department (T7).
     pub by_department: Vec<UsageBucketDto>,
+    /// Member x model x channel, largest first, capped at
+    /// `USAGE_BREAKDOWN_LIMIT` rows.
+    pub breakdown: Vec<UsageBreakdownDto>,
+    /// Whether `breakdown` was cut at that cap.
+    pub breakdown_truncated: bool,
     /// How many media generations in this window were metered at zero because
     /// nothing priced them.
     ///

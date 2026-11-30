@@ -20,8 +20,8 @@ use crate::error::BillingError;
 use crate::models::{
     AgentSessionDetailDto, AgentSessionDto, AgentSessionPageDto, CheckoutResultDto, DepartmentBudgetDto,
     EnterpriseReportDto, EntitlementDto, KeyUsageDto, LatencyTrendPointDto, LicenseInfoDto, LlmCallDto, LlmCallPageDto,
-    MediaAssetDto, ModelPriceDto, PlanDto, TopUserDto, UsageBucketDto, UsageEventDto, UsageEventPageDto,
-    UsageSummaryDto,
+    MediaAssetDto, ModelPriceDto, PlanDto, TopUserDto, UsageBreakdownDto, UsageBucketDto, UsageEventDto,
+    UsageEventPageDto, UsageSummaryDto,
 };
 
 /// Pluggable payment backend. The default `ManualBillingProvider` is a stub
@@ -174,6 +174,9 @@ const BUDGET_WINDOW_MS: i64 = 30 * 24 * 3600 * 1000;
 /// string disables the restriction, so one statement serves a company admin
 /// and a group admin with no dynamically built SQL.
 const AUDIT_TENANT_CLAUSE: &str = " AND (? = '' OR user_id IN (SELECT user_id FROM one_user_org WHERE tenant_id = ?))";
+
+/// Most member x model x channel rows one usage summary carries.
+const USAGE_BREAKDOWN_LIMIT: i64 = 2000;
 
 /// One session row: id, owner, turns, tokens, cost, questions, first and last
 /// activity.
@@ -1632,13 +1635,14 @@ impl BillingService {
     /// channel, and day, plus grand totals.
     pub async fn usage_summary(&self, enterprise_id: &str, since_ms: i64) -> Result<UsageSummaryDto, BillingError> {
         let mut by_user = self.buckets(enterprise_id, since_ms, "user_id").await?;
-        let mut departments = {
+        let departments = {
             let ids: Vec<&str> = by_user.iter().map(|b| b.key.as_str()).collect();
             self.user_departments(&ids).await
         };
         for bucket in &mut by_user {
-            bucket.department = departments.remove(&bucket.key);
+            bucket.department = departments.get(&bucket.key).cloned();
         }
+        let (breakdown, breakdown_truncated) = self.usage_breakdown(enterprise_id, since_ms, &departments).await?;
         let by_model = self
             .buckets(enterprise_id, since_ms, "COALESCE(model, 'unknown')")
             .await?;
@@ -1687,6 +1691,8 @@ impl BillingService {
             by_channel,
             by_day,
             by_department,
+            breakdown,
+            breakdown_truncated,
             unpriced_media_calls,
             unpriced_media_models: unpriced_models
                 .unwrap_or_default()
@@ -1696,6 +1702,48 @@ impl BillingService {
                 .map(str::to_owned)
                 .collect(),
         })
+    }
+
+    /// The member x model x channel rows behind the usage report.
+    async fn usage_breakdown(
+        &self,
+        enterprise_id: &str,
+        since_ms: i64,
+        departments: &HashMap<String, String>,
+    ) -> Result<(Vec<UsageBreakdownDto>, bool), BillingError> {
+        type Row = (String, String, String, i64, i64, i64, i64, i64);
+        let mut rows: Vec<Row> = self
+            .db
+            .fetch_all_as::<Row>(
+                "SELECT user_id, COALESCE(model, 'unknown') AS m, COALESCE(channel_id, 'unknown') AS c, COUNT(*), \
+                 CAST(COALESCE(SUM(input_tokens), 0) AS SIGNED), CAST(COALESCE(SUM(output_tokens), 0) AS SIGNED), \
+                 CAST(COALESCE(SUM(total_tokens), 0) AS SIGNED), \
+                 CAST(COALESCE(SUM(estimated_cost_micros), 0) AS SIGNED) \
+                 FROM one_usage_events WHERE enterprise_id = ? AND created_at >= ? \
+                 GROUP BY user_id, m, c \
+                 ORDER BY CAST(COALESCE(SUM(total_tokens), 0) AS SIGNED) DESC, COUNT(*) DESC, user_id, m, c LIMIT ?",
+                &db_params![enterprise_id, since_ms, USAGE_BREAKDOWN_LIMIT + 1],
+            )
+            .await?;
+        let truncated = rows.len() as i64 > USAGE_BREAKDOWN_LIMIT;
+        rows.truncate(USAGE_BREAKDOWN_LIMIT as usize);
+        let rows = rows
+            .into_iter()
+            .map(
+                |(user_id, model, channel, turns, input_tokens, output_tokens, total_tokens, cost)| UsageBreakdownDto {
+                    department: departments.get(&user_id).cloned(),
+                    user_id,
+                    model,
+                    channel,
+                    turns,
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    estimated_cost_micros: cost,
+                },
+            )
+            .collect();
+        Ok((rows, truncated))
     }
 
     /// Grouped aggregation. `key_expr` is a trusted SQL expression (never user
@@ -4225,6 +4273,33 @@ mod tests {
         assert_eq!(bucket("unknown").turns, 1);
         // Channel is an orthogonal dimension: the model buckets are unaffected.
         assert_eq!(summary.by_model.len(), 2);
+        // The detail behind both: one row per member x model x channel, adding
+        // up to the same totals.
+        let mut detail: Vec<(&str, &str, i64, i64, i64)> = summary
+            .breakdown
+            .iter()
+            .map(|r| {
+                (
+                    r.model.as_str(),
+                    r.channel.as_str(),
+                    r.turns,
+                    r.input_tokens,
+                    r.total_tokens,
+                )
+            })
+            .collect();
+        detail.sort_unstable();
+        assert_eq!(
+            detail,
+            [
+                ("claude-opus-4-8", "personal-provider", 1, 10, 20),
+                ("claude-opus-4-8", "prov_chan_chanA", 1, 10, 20),
+                ("gpt-4", "prov_chan_chanA", 1, 10, 20),
+                ("gpt-4", "unknown", 1, 10, 20),
+            ]
+        );
+        assert!(summary.breakdown.iter().all(|r| r.user_id == "alice"));
+        assert!(!summary.breakdown_truncated);
         // The raw row keeps the column verbatim — the frontend, not this
         // crate, strips the `prov_chan_` prefix and resolves display names.
         let page = svc
