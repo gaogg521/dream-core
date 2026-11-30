@@ -74,6 +74,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "billing_016_price_currency",
         include_str!("../migrations/billing_016_price_currency.sql"),
     ),
+    (
+        "billing_017_conversation_questions",
+        include_str!("../migrations/billing_017_conversation_questions.sql"),
+    ),
 ];
 
 const MIGRATIONS_MYSQL: &[(&str, &str)] = &[
@@ -144,6 +148,10 @@ const MIGRATIONS_MYSQL: &[(&str, &str)] = &[
     (
         "billing_012_signed_license",
         include_str!("../migrations_mysql/billing_012_signed_license.sql"),
+    ),
+    (
+        "billing_017_conversation_questions",
+        include_str!("../migrations_mysql/billing_017_conversation_questions.sql"),
     ),
 ];
 

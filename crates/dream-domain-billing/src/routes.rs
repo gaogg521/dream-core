@@ -69,6 +69,13 @@ pub fn one_billing_routes(state: OneBillingRouterState) -> Router {
             "/api/one/billing/audit/conversations/{conversation_id}/messages",
             get(billing_audit_read_conversation),
         )
+        // The questions members type, synced by their clients while connected;
+        // the read is audited like the transcript one.
+        .route("/api/one/billing/audit/questions", post(billing_sync_questions))
+        .route(
+            "/api/one/billing/audit/conversations/{conversation_id}/questions",
+            get(billing_audit_list_questions),
+        )
         .route(
             "/api/one/billing/department-budgets",
             get(billing_list_department_budgets).put(billing_set_department_budget),
@@ -1424,6 +1431,47 @@ async fn billing_audit_read_conversation(
         state
             .service
             .audit_read_conversation(&user.id, &conversation_id)
+            .await?,
+    )))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncQuestionsBody {
+    questions: Vec<crate::service::ConversationQuestionInput>,
+}
+
+/// Member: store the questions typed since the last sync.
+async fn billing_sync_questions(
+    State(state): State<OneBillingRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Json(body): Json<SyncQuestionsBody>,
+) -> Result<Json<ApiResponse<()>>, BillingError> {
+    state
+        .service
+        .record_conversation_questions(&user.id, &body.questions)
+        .await?;
+    Ok(Json(ApiResponse::ok(())))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationQuestionsQuery {
+    /// Whose conversation: ids are minted per member.
+    user_id: String,
+}
+
+/// Admin: what one member asked in one conversation.
+async fn billing_audit_list_questions(
+    State(state): State<OneBillingRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(conversation_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ConversationQuestionsQuery>,
+) -> Result<Json<ApiResponse<crate::service::ConversationQuestionsDto>>, BillingError> {
+    Ok(Json(ApiResponse::ok(
+        state
+            .service
+            .audit_list_questions(&user.id, &query.user_id, &conversation_id)
             .await?,
     )))
 }

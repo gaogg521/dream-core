@@ -374,6 +374,9 @@ pub struct AgentSessionDto {
     pub estimated_cost_micros: i64,
     pub first_seen_at: i64,
     pub last_seen_at: i64,
+    /// How many of the member's own questions have been synced for it. The text
+    /// is only served by the audited read.
+    pub question_count: i64,
 }
 
 /// A page of `AgentSessionDto` plus the total session count matching the

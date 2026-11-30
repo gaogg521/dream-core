@@ -175,6 +175,29 @@ const BUDGET_WINDOW_MS: i64 = 30 * 24 * 3600 * 1000;
 /// and a group admin with no dynamically built SQL.
 const AUDIT_TENANT_CLAUSE: &str = " AND (? = '' OR user_id IN (SELECT user_id FROM one_user_org WHERE tenant_id = ?))";
 
+/// One session row: id, owner, turns, tokens, cost, questions, first and last
+/// activity.
+type SessionRow = (String, String, i64, i64, i64, i64, i64, i64);
+
+const SESSION_COLUMNS_SQL: &str = "SELECT conversation_id, MIN(user_id), CAST(SUM(turns) AS SIGNED), \
+     CAST(COALESCE(SUM(total_tokens), 0) AS SIGNED), \
+     CAST(COALESCE(SUM(estimated_cost_micros), 0) AS SIGNED), \
+     CAST(SUM(questions) AS SIGNED), MIN(seen_at), MAX(seen_at)";
+
+/// Everything that makes a conversation a session: its metered turns and its
+/// synced questions, in one shape. Each half binds the enterprise id, the tenant
+/// twice, then whatever its filter needs.
+fn session_activity_sql(usage_filter: &str, question_filter: &str) -> String {
+    format!(
+        "SELECT conversation_id, user_id, 1 AS turns, total_tokens, estimated_cost_micros, 0 AS questions, \
+         created_at AS seen_at FROM one_usage_events \
+         WHERE enterprise_id = ?{AUDIT_TENANT_CLAUSE} AND {usage_filter} \
+         UNION ALL \
+         SELECT conversation_id, user_id, 0, 0, 0, 1, asked_at FROM one_conversation_questions \
+         WHERE enterprise_id = ?{AUDIT_TENANT_CLAUSE} AND {question_filter}"
+    )
+}
+
 /// The slice of a company an admin may audit. See
 /// [`BillingService::resolve_audit_scope`].
 #[derive(Debug, Clone)]
@@ -2346,7 +2369,9 @@ impl BillingService {
     }
 
     /// One page of agent sessions (E5 "可观测" / 智能体会话), derived by
-    /// grouping `one_usage_events` on `conversation_id` — rows with no
+    /// grouping `one_usage_events` and the synced questions on
+    /// `conversation_id`. A conversation with questions but no metered turn
+    /// (an agent that reports no usage) is still a session. Rows with no
     /// conversation id (never attributed to a specific session) are excluded
     /// rather than folded into one synthetic "no conversation" bucket, which
     /// would mix unrelated turns together under a misleading shared identity.
@@ -2359,47 +2384,46 @@ impl BillingService {
     ) -> Result<AgentSessionPageDto, BillingError> {
         let limit = limit.clamp(1, 200);
         let offset = offset.max(0);
+        let activity = session_activity_sql("created_at >= ?", "asked_at >= ?");
+        let mut params = db_params![
+            scope.enterprise_id(),
+            scope.tenant_bind(),
+            scope.tenant_bind(),
+            since_ms,
+            scope.enterprise_id(),
+            scope.tenant_bind(),
+            scope.tenant_bind(),
+            since_ms
+        ]
+        .to_vec();
 
         let total: i64 = self
             .db
             .fetch_one_scalar(
                 &format!(
-                    "SELECT COUNT(DISTINCT conversation_id) FROM one_usage_events \
-                WHERE enterprise_id = ?{AUDIT_TENANT_CLAUSE} AND created_at >= ? AND conversation_id IS NOT NULL"
+                    "SELECT COUNT(DISTINCT conversation_id) FROM ({activity}) AS activity \
+                     WHERE conversation_id IS NOT NULL"
                 ),
-                &db_params![
-                    scope.enterprise_id(),
-                    scope.tenant_bind(),
-                    scope.tenant_bind(),
-                    since_ms
-                ],
+                &params,
             )
             .await?;
 
-        type Row = (String, String, i64, i64, i64, i64, i64);
-        let rows: Vec<Row> = self
+        params.extend(db_params![limit, offset]);
+        let rows: Vec<SessionRow> = self
             .db
-            .fetch_all_as::<Row>(
+            .fetch_all_as::<SessionRow>(
                 &format!(
-                    "SELECT conversation_id, MIN(user_id), COUNT(*), CAST(COALESCE(SUM(total_tokens), 0) AS SIGNED), \
-                CAST(COALESCE(SUM(estimated_cost_micros), 0) AS SIGNED), MIN(created_at), MAX(created_at) \
-                FROM one_usage_events \
-                WHERE enterprise_id = ?{AUDIT_TENANT_CLAUSE} AND created_at >= ? AND conversation_id IS NOT NULL \
-                GROUP BY conversation_id ORDER BY MAX(created_at) DESC LIMIT ? OFFSET ?"
+                    "{SESSION_COLUMNS_SQL} FROM ({activity}) AS activity WHERE conversation_id IS NOT NULL \
+                     GROUP BY conversation_id ORDER BY MAX(seen_at) DESC LIMIT ? OFFSET ?"
                 ),
-                &db_params![
-                    scope.enterprise_id(),
-                    scope.tenant_bind(),
-                    scope.tenant_bind(),
-                    since_ms,
-                    limit,
-                    offset
-                ],
+                &params,
             )
             .await?;
 
         let mut sessions = Vec::with_capacity(rows.len());
-        for (conversation_id, user_id, turn_count, total_tokens, cost, first_seen_at, last_seen_at) in rows {
+        for row in rows {
+            let (conversation_id, user_id, turn_count, total_tokens, cost, question_count, first_seen_at, last_seen_at) =
+                row;
             let models: Vec<String> = self
                 .db
                 .fetch_all_scalar(
@@ -2424,6 +2448,7 @@ impl BillingService {
                 estimated_cost_micros: cost,
                 first_seen_at,
                 last_seen_at,
+                question_count,
             });
         }
 
@@ -2437,20 +2462,16 @@ impl BillingService {
         scope: &AuditScope,
         conversation_id: &str,
     ) -> Result<Option<AgentSessionDetailDto>, BillingError> {
-        type Row = (String, String, i64, i64, i64, i64, i64);
-        let row: Option<Row> = self
+        let activity = session_activity_sql("conversation_id = ?", "conversation_id = ?");
+        let row: Option<SessionRow> = self
             .db
-            .fetch_optional_as::<Row>(
-                &format!(
-                    "SELECT conversation_id, MIN(user_id), COUNT(*), \
-                     CAST(COALESCE(SUM(total_tokens), 0) AS SIGNED), \
-                     CAST(COALESCE(SUM(estimated_cost_micros), 0) AS SIGNED), \
-                     MIN(created_at), MAX(created_at) \
-                     FROM one_usage_events \
-                     WHERE enterprise_id = ?{AUDIT_TENANT_CLAUSE} \
-                       AND conversation_id = ? GROUP BY conversation_id"
-                ),
+            .fetch_optional_as::<SessionRow>(
+                &format!("{SESSION_COLUMNS_SQL} FROM ({activity}) AS activity GROUP BY conversation_id"),
                 &db_params![
+                    scope.enterprise_id(),
+                    scope.tenant_bind(),
+                    scope.tenant_bind(),
+                    conversation_id,
                     scope.enterprise_id(),
                     scope.tenant_bind(),
                     scope.tenant_bind(),
@@ -2458,9 +2479,11 @@ impl BillingService {
                 ],
             )
             .await?;
-        let Some((conversation_id, user_id, turn_count, total_tokens, cost, first_seen_at, last_seen_at)) = row else {
+        let Some(row) = row else {
             return Ok(None);
         };
+        let (conversation_id, user_id, turn_count, total_tokens, cost, question_count, first_seen_at, last_seen_at) =
+            row;
         let models: Vec<String> = self
             .db
             .fetch_all_scalar(
@@ -2502,6 +2525,7 @@ impl BillingService {
             estimated_cost_micros: cost,
             first_seen_at,
             last_seen_at,
+            question_count,
         };
         Ok(Some(AgentSessionDetailDto {
             session,
@@ -2617,6 +2641,148 @@ fn percentile_of_sorted(sorted: &[i64], p: f64) -> Option<i64> {
             let idx = (((n - 1) as f64) * p).floor() as usize;
             Some(sorted[idx.min(n - 1)])
         }
+    }
+}
+
+// --- Synced questions: what members typed, and the audited read of it ---
+
+/// Longest question kept; longer input is cut at a character boundary.
+pub const MAX_QUESTION_CHARS: usize = 20_000;
+/// Most questions accepted in one upload.
+pub const MAX_QUESTIONS_PER_UPLOAD: usize = 50;
+/// Longest client-minted conversation or message id accepted.
+const MAX_QUESTION_ID_CHARS: usize = 128;
+/// Most recent questions returned for one conversation.
+const QUESTION_PAGE: i64 = 500;
+
+/// One question the member typed, as their client uploads it.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationQuestionInput {
+    /// The member's LOCAL conversation id.
+    pub conversation_id: String,
+    /// Client-minted id; a retried upload with the same one is ignored.
+    pub message_id: String,
+    pub content: String,
+    #[serde(default)]
+    pub asked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationQuestionDto {
+    pub id: String,
+    pub content: String,
+    pub asked_at: i64,
+}
+
+/// An admin's view of what one member asked in one conversation.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationQuestionsDto {
+    /// The latest page, ascending.
+    pub questions: Vec<ConversationQuestionDto>,
+    pub has_more_before: bool,
+}
+
+impl BillingService {
+    /// Store questions synced by a member's client. Members of no company are
+    /// accepted and ignored: nothing of theirs is ever kept. Entries without an
+    /// id or text are skipped rather than failing the batch, which the client
+    /// would otherwise drop whole.
+    pub async fn record_conversation_questions(
+        &self,
+        user_id: &str,
+        questions: &[ConversationQuestionInput],
+    ) -> Result<(), BillingError> {
+        let Some(enterprise_id) = self.resolve_enterprise_id(user_id).await? else {
+            return Ok(());
+        };
+        if questions.len() > MAX_QUESTIONS_PER_UPLOAD {
+            return Err(BillingError::BadRequest(format!(
+                "at most {MAX_QUESTIONS_PER_UPLOAD} questions per upload"
+            )));
+        }
+        let usable_id = |id: &str| !id.is_empty() && id.chars().count() <= MAX_QUESTION_ID_CHARS;
+        let now = now_ms();
+        for question in questions {
+            let conversation_id = question.conversation_id.trim();
+            let message_id = question.message_id.trim();
+            if !usable_id(conversation_id) || !usable_id(message_id) || question.content.trim().is_empty() {
+                continue;
+            }
+            let content: String = question.content.chars().take(MAX_QUESTION_CHARS).collect();
+            // The client's clock orders its own questions; it may not date one
+            // in the future.
+            let asked_at = question.asked_at.filter(|at| *at > 0).map_or(now, |at| at.min(now));
+            self.upsert(
+                "INSERT INTO one_conversation_questions \
+                 (id, enterprise_id, user_id, conversation_id, message_id, content, asked_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, conversation_id, message_id) DO NOTHING",
+                "INSERT IGNORE INTO one_conversation_questions \
+                 (id, enterprise_id, user_id, conversation_id, message_id, content, asked_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                &db_params![
+                    generate_prefixed_id("ques"),
+                    enterprise_id.as_str(),
+                    user_id,
+                    conversation_id,
+                    message_id,
+                    content,
+                    asked_at,
+                    now,
+                ],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Admin reads what one member asked in one conversation. Same scope rule
+    /// and the same audit trail as the transcript read.
+    pub async fn audit_list_questions(
+        &self,
+        actor_user_id: &str,
+        owner_user_id: &str,
+        conversation_id: &str,
+    ) -> Result<ConversationQuestionsDto, BillingError> {
+        let scope = self
+            .resolve_audit_scope(actor_user_id)
+            .await?
+            .ok_or_else(|| BillingError::Forbidden("conversation audit is admin-only".into()))?;
+        if !self.user_in_audit_scope(&scope, owner_user_id).await? {
+            // Out of scope reads as "not found", as for transcripts.
+            return Err(BillingError::BadRequest("conversation not found".into()));
+        }
+        let mut rows: Vec<(String, String, i64)> = self
+            .db
+            .fetch_all_as(
+                "SELECT id, content, asked_at FROM one_conversation_questions \
+                 WHERE enterprise_id = ? AND user_id = ? AND conversation_id = ? \
+                 ORDER BY asked_at DESC, created_at DESC LIMIT ?",
+                &db_params![scope.enterprise_id(), owner_user_id, conversation_id, QUESTION_PAGE + 1],
+            )
+            .await?;
+        let has_more_before = rows.len() as i64 > QUESTION_PAGE;
+        rows.truncate(QUESTION_PAGE as usize);
+        rows.reverse();
+        if !rows.is_empty() {
+            self.write_audit(
+                &self.tenant_of_user(owner_user_id).await,
+                actor_user_id,
+                "billing.conversation.questions_read",
+                conversation_id,
+                None,
+            )
+            .await;
+        }
+        Ok(ConversationQuestionsDto {
+            questions: rows
+                .into_iter()
+                .map(|(id, content, asked_at)| ConversationQuestionDto { id, content, asked_at })
+                .collect(),
+            has_more_before,
+        })
     }
 }
 
@@ -6130,6 +6296,118 @@ mod tests {
             svc.request_conversation_upload("admin-1", "outsider", "conv-2")
                 .await
                 .is_err(),
+        );
+    }
+
+    fn question(conversation: &str, message: &str, content: &str) -> ConversationQuestionInput {
+        ConversationQuestionInput {
+            conversation_id: conversation.into(),
+            message_id: message.into(),
+            content: content.into(),
+            asked_at: Some(1_000),
+        }
+    }
+
+    #[tokio::test]
+    async fn synced_questions_are_stored_once_and_only_for_company_members() {
+        let (svc, pool) = audit_service().await;
+        let long = "问".repeat(MAX_QUESTION_CHARS + 10);
+
+        let batch = [
+            question("conv-q", "m1", "第一个问题"),
+            question("conv-q", "m2", &long),
+            question("conv-q", "m3", "   "),
+            question("", "m4", "no conversation"),
+        ];
+        svc.record_conversation_questions("member-1", &batch).await.unwrap();
+        svc.record_conversation_questions("member-1", &batch).await.unwrap(); // a retry
+        svc.record_conversation_questions("nobody", &[question("conv-p", "m1", "personal")])
+            .await
+            .unwrap();
+
+        let stored: Vec<(String, String)> =
+            sqlx::query_as("SELECT message_id, content FROM one_conversation_questions ORDER BY message_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored.len(),
+            2,
+            "blank, unattributed, repeated and personal entries are not kept"
+        );
+        assert_eq!(stored[0], ("m1".to_owned(), "第一个问题".to_owned()));
+        assert_eq!(stored[1].1.chars().count(), MAX_QUESTION_CHARS);
+
+        let too_many: Vec<_> = (0..=MAX_QUESTIONS_PER_UPLOAD)
+            .map(|i| question("conv-q", &format!("x{i}"), "q"))
+            .collect();
+        assert!(svc.record_conversation_questions("member-1", &too_many).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn admins_see_questions_as_sessions_and_every_read_is_audited() {
+        let (svc, pool) = audit_service().await;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS one_audit_logs (id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, username TEXT, action TEXT, resource TEXT, latency_ms INTEGER, result TEXT, created_at INTEGER);
+             INSERT INTO one_enterprise_members (user_id, enterprise_id, role, joined_at) VALUES ('outsider', 'ent-2', 'member', 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // One conversation has a metered turn and a question; the other only a
+        // question (an agent that reports no usage).
+        svc.record_turn("member-1", Some("conv-metered"), Some("m"), None, Some(10), Some(5))
+            .await
+            .unwrap();
+        svc.record_conversation_questions(
+            "member-1",
+            &[
+                question("conv-metered", "m1", "怎么配置"),
+                question("conv-asked", "m2", "只有提问"),
+            ],
+        )
+        .await
+        .unwrap();
+        let scope = company("ent-1");
+
+        let page = svc.list_sessions(&scope, 0, 50, 0).await.unwrap();
+        assert_eq!(page.total, 2);
+        let find = |id: &str| page.sessions.iter().find(|s| s.conversation_id == id).unwrap();
+        let metered = find("conv-metered");
+        assert_eq!(
+            (metered.turn_count, metered.total_tokens, metered.question_count),
+            (1, 15, 1)
+        );
+        let asked = find("conv-asked");
+        assert_eq!((asked.turn_count, asked.total_tokens, asked.question_count), (0, 0, 1));
+        assert!(asked.models.is_empty());
+        let detail = svc.get_session(&scope, "conv-asked").await.unwrap().unwrap();
+        assert_eq!(detail.session.question_count, 1);
+
+        let view = svc
+            .audit_list_questions("admin-1", "member-1", "conv-asked")
+            .await
+            .unwrap();
+        assert_eq!(view.questions.len(), 1);
+        assert_eq!(view.questions[0].content, "只有提问");
+        assert!(!view.has_more_before);
+        let reads: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM one_audit_logs WHERE action = 'billing.conversation.questions_read' AND resource = 'conv-asked'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(reads, 1);
+
+        assert!(
+            svc.audit_list_questions("member-1", "member-1", "conv-asked")
+                .await
+                .is_err()
+        );
+        assert!(
+            svc.audit_list_questions("admin-1", "outsider", "conv-asked")
+                .await
+                .is_err()
         );
     }
 
