@@ -2542,7 +2542,7 @@ impl ConversationService {
         user_id: &str,
         id: &str,
         req: UpdateConversationRequest,
-        task_manager: &Arc<dyn IWorkerTaskManager>,
+        _task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<ConversationResponse, ConversationError> {
         let existing = self
             .conversation_repo
@@ -2647,11 +2647,6 @@ impl ConversationService {
         // Handle pinned_at: set timestamp on pin, clear on unpin
         let pinned_at = req.pinned.map(|p| if p { Some(now) } else { None });
 
-        let model_changed = req.model.as_ref().is_some_and(|new_model| {
-            let new_json = serde_json::to_string(new_model).unwrap_or_default();
-            existing.model.as_deref() != Some(new_json.as_str())
-        });
-
         let model_json = req
             .model
             .as_ref()
@@ -2709,16 +2704,6 @@ impl ConversationService {
             .await?;
         }
 
-        if model_changed {
-            info!(
-                model_changed = true,
-                "Conversation updated, killing agent task due to model change"
-            );
-            if let Err(e) = task_manager.kill(id, None) {
-                warn!(error = %ErrorChain(&e), "Failed to kill agent after model change");
-            }
-        }
-
         // Re-fetch to return the updated version
         let updated = self
             .conversation_repo
@@ -2735,10 +2720,8 @@ impl ConversationService {
     }
 
     /// Merge a JSON patch into `conversation.extra` without touching model,
-    /// name, pinned flag, or task lifecycle. Intended for internal callers
-    /// (e.g. `TeamSessionService::ensure_session` writing
-    /// `team_mcp_stdio_config`) where a full `update()` would kill the agent
-    /// on a spurious model comparison.
+    /// or pinned flag. Internal callers can use this to patch fields such as
+    /// `team_mcp_stdio_config`.
     #[tracing::instrument(skip_all, fields(user_id = %user_id, conversation_id = %conversation_id))]
     pub async fn update_extra(
         &self,

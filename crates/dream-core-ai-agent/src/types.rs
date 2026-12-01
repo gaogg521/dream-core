@@ -38,6 +38,8 @@ pub struct PromptMediaCaps {
 pub struct BuildTaskOptions {
     pub context: AgentSessionContext,
     pub runtime_capabilities: RuntimeCapabilities,
+    /// Apply the selected model at a turn boundary when reusing a DreamEngine task.
+    pub apply_model_selection: bool,
 }
 
 impl BuildTaskOptions {
@@ -45,6 +47,7 @@ impl BuildTaskOptions {
         Self {
             context,
             runtime_capabilities: RuntimeCapabilities::default(),
+            apply_model_selection: false,
         }
     }
 

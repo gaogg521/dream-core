@@ -2716,8 +2716,10 @@ async fn update_extra_merge() {
 }
 
 #[tokio::test]
-async fn update_model() {
-    let (svc, _broadcaster, _repo, task_mgr) = make_service();
+async fn model_selection_update_preserves_the_active_turn() {
+    let mock_task_mgr = Arc::new(MockTaskManager::new());
+    let (svc, _broadcaster, _repo) = make_service_with_mock_task_manager(mock_task_mgr.clone());
+    let task_mgr: Arc<dyn IWorkerTaskManager> = mock_task_mgr.clone();
     let workspace = ensure_test_workspace_path();
 
     // Top-level model updates are only valid on dream conversations
@@ -2734,11 +2736,18 @@ async fn update_model() {
         "model": { "provider_id": "p2", "model": "new-model" }
     }))
     .unwrap();
+    mock_task_mgr.insert_agent(&conv.id, AgentInstance::Mock(Arc::new(MidturnMockAgent::new(&conv.id))));
+    let _claim = svc.runtime_state().try_claim_turn(&conv.id, "turn-active").unwrap();
     let updated = svc.update("user_1", &conv.id, req, &task_mgr).await.unwrap();
 
     let model = updated.model.unwrap();
     assert_eq!(model.provider_id, "p2");
     assert_eq!(model.model, "new-model");
+    assert_eq!(mock_task_mgr.kill_count(), 0);
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some("turn-active")
+    );
 }
 
 #[tokio::test]

@@ -121,7 +121,7 @@ impl ConversationTurnOrchestrator {
         });
     }
 
-    async fn run_attempt(&self, input: TurnAttemptInput) -> Result<TurnAttemptResult, ConversationTurnResult> {
+    async fn run_attempt(&self, mut input: TurnAttemptInput) -> Result<TurnAttemptResult, ConversationTurnResult> {
         let build_started_at = now_ms();
         let availability_agent_id = availability_agent_id(&input.build_options);
         let backend = acp_backend_from_build_options(&input.build_options).map(str::to_owned);
@@ -134,6 +134,7 @@ impl ConversationTurnOrchestrator {
             "Agent task build started"
         );
 
+        input.build_options.apply_model_selection = true;
         let agent = match self
             .task_manager
             .get_or_build_task(&input.conv_id, input.build_options)

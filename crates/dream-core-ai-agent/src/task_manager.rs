@@ -3,7 +3,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use dream_core_common::{
-    AgentKillReason, AgentType, ConversationStatus, ErrorChain, OnConversationDelete, TimestampMs, now_ms,
+    AgentKillReason, AgentType, ConversationStatus, ErrorChain, OnConversationDelete, ProviderWithModel, TimestampMs,
+    now_ms,
 };
 use futures_util::future::{BoxFuture, join_all};
 use tokio::sync::OnceCell;
@@ -82,6 +83,7 @@ pub trait IWorkerTaskManager: Send + Sync {
 struct ManagedAgentTask {
     agent: AgentInstance,
     runtime_capabilities: RuntimeCapabilities,
+    model: Option<ProviderWithModel>,
 }
 
 /// Per-conversation slot: an [`OnceCell`] that the first concurrent caller
@@ -235,16 +237,19 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // first request is still closing the previous MCP transports.
         let gate = self.lifecycle_gate(conversation_id);
         let _build_guard = gate.lock().await;
-        if let Some(existing) = self.initialised_managed_task(conversation_id)
-            && !existing.runtime_capabilities.satisfies(&options.runtime_capabilities)
-        {
-            info!(
-                conversation_id,
-                "Rebuilding agent task because runtime capabilities changed"
-            );
-            self.remove_and_wait(conversation_id, Some(AgentKillReason::RuntimeCapabilityChanged))
-                .await;
-            self.refresh_runtime_token_for_new_task(&mut options);
+        let model = (options.context.agent_type() == AgentType::DreamEngine).then(|| options.context.model.clone());
+        if let Some(existing) = self.initialised_managed_task(conversation_id) {
+            let model_changed = options.apply_model_selection && model.is_some() && existing.model != model;
+            let capabilities_changed = !existing.runtime_capabilities.satisfies(&options.runtime_capabilities);
+            if model_changed || capabilities_changed {
+                info!(
+                    conversation_id,
+                    model_changed, capabilities_changed, "Rebuilding agent task"
+                );
+                let reason = capabilities_changed.then_some(AgentKillReason::RuntimeCapabilityChanged);
+                self.remove_and_wait(conversation_id, reason).await;
+                self.refresh_runtime_token_for_new_task(&mut options);
+            }
         }
 
         // Atomically obtain the per-conversation slot. `DashMap::entry` is
@@ -269,6 +274,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                 Ok::<ManagedAgentTask, AgentError>(ManagedAgentTask {
                     agent,
                     runtime_capabilities,
+                    model,
                 })
             })
             .await?;
@@ -598,6 +604,7 @@ mod tests {
         ManagedAgentTask {
             agent,
             runtime_capabilities: RuntimeCapabilities::default(),
+            model: None,
         }
     }
 
@@ -686,6 +693,24 @@ mod tests {
         let h2 = mgr.get_or_build_task("conv-1", make_options("conv-1")).await.unwrap();
         assert!(same_mock(&h1, &h2));
         assert_eq!(mgr.active_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn dream_engine_model_selection_replaces_the_task_only_at_a_turn_boundary() {
+        let mgr = make_manager();
+        let mut options = make_options("conv-1");
+        options.context.conversation.agent_type = AgentType::DreamEngine;
+        let running = mgr.get_or_build_task("conv-1", options.clone()).await.unwrap();
+
+        options.context.model.use_model = Some("next-model".into());
+        let ensured = mgr.get_or_build_task("conv-1", options.clone()).await.unwrap();
+        assert!(same_mock(&running, &ensured));
+
+        options.apply_model_selection = true;
+        let next_turn = mgr.get_or_build_task("conv-1", options.clone()).await.unwrap();
+        assert!(!same_mock(&running, &next_turn));
+        let same_model = mgr.get_or_build_task("conv-1", options).await.unwrap();
+        assert!(same_mock(&next_turn, &same_model));
     }
 
     #[tokio::test]
