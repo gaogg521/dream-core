@@ -1,12 +1,11 @@
-//! Members' personal knowledge documents and assistant memory, as the company
-//! sees them.
+//! Members' assistant memory and personal knowledge, as the company sees them.
 //!
-//! Both live on the member's own machine. While the client is connected it
-//! mirrors them here: it reads what this server already holds for that device,
-//! uploads what changed and names what is gone. Administrators read the mirror
-//! — together with the personal documents a connected member keeps on this
-//! server — under the same scope rule and audit trail as conversation audit.
-//! Members are told so by the client.
+//! The memory lives on the member's own machine. While the client is connected
+//! it mirrors it here: it reads what this server already holds for that device,
+//! uploads what changed and names what is gone. Knowledge kept on a member's
+//! machine is never uploaded; what administrators see of knowledge is the
+//! personal documents members saved on this server. Both are read under the
+//! same scope rule and audit trail as conversation audit.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +27,8 @@ const MAX_DEVICE_CHARS: usize = 64;
 const MAX_TITLE_CHARS: usize = 300;
 const MAX_PAGE: i64 = 100;
 
-const KINDS: [&str; 2] = ["knowledge", "memory"];
+const KIND_MEMORY: &str = "memory";
+const KIND_KNOWLEDGE: &str = "knowledge";
 /// A row mirrored from a member's machine.
 const ORIGIN_DEVICE: &str = "device";
 /// A personal document the member keeps on this server.
@@ -138,7 +138,7 @@ fn usable_id(value: &str, max: usize) -> bool {
 }
 
 fn known_kind(kind: &str) -> Result<(), BillingError> {
-    if KINDS.contains(&kind) {
+    if kind == KIND_MEMORY || kind == KIND_KNOWLEDGE {
         Ok(())
     } else {
         Err(BillingError::BadRequest("unknown content kind".into()))
@@ -235,7 +235,8 @@ impl BillingService {
         }
         let now = now_ms();
         for item in &sync.upsert {
-            if !KINDS.contains(&item.kind.as_str())
+            // Only memory is taken from a device.
+            if item.kind != KIND_MEMORY
                 || !usable_id(&item.source_id, MAX_ID_CHARS)
                 || !usable_id(&item.content_hash, MAX_ID_CHARS)
                 || item.content.len() > MAX_CONTENT_BYTES
@@ -324,54 +325,50 @@ impl BillingService {
         let needle = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
         let user = query.user_id.as_deref().filter(|id| !id.is_empty());
 
-        let mut params: Vec<DbValue> = vec![scope.enterprise_id().into(), query.kind.as_str().into()];
-        let mut mirror = String::from(
-            "SELECT id, user_id, 'device' AS origin, title, group_name, size_bytes, updated_at \
-             FROM one_member_content WHERE enterprise_id = ? AND kind = ? AND ",
-        );
-        mirror.push_str(&scope_clause(&scope, "user_id", &mut params));
-        if let Some(user) = user {
-            mirror.push_str(" AND user_id = ?");
-            params.push(user.into());
-        }
-        if let Some(needle) = needle {
-            mirror.push_str(" AND (title LIKE ? ESCAPE '!' OR content LIKE ? ESCAPE '!')");
-            params.push(contains_pattern(needle).into());
-            params.push(contains_pattern(needle).into());
-        }
-        let mut union = mirror;
-        if query.kind == "knowledge" && self.has_server_documents().await {
-            let mut server = String::from(
-                " UNION ALL SELECT id, created_by AS user_id, 'server' AS origin, title, '' AS group_name, \
+        // Memory is the devices' mirror; knowledge is what sits on this server.
+        let (select, owner, mut params): (&str, &str, Vec<DbValue>) = if query.kind == KIND_MEMORY {
+            (
+                "SELECT id, user_id, 'device' AS origin, title, group_name, size_bytes, updated_at \
+                 FROM one_member_content WHERE kind = 'memory' AND enterprise_id = ? AND ",
+                "user_id",
+                vec![scope.enterprise_id().into()],
+            )
+        } else if self.has_server_documents().await {
+            (
+                "SELECT id, created_by AS user_id, 'server' AS origin, title, '' AS group_name, \
                  COALESCE(LENGTH(content), 0) AS size_bytes, \
                  CASE WHEN updated_at > 0 THEN updated_at ELSE created_at END AS updated_at \
                  FROM one_rag_documents WHERE scope = 'personal' AND ",
-            );
-            server.push_str(&scope_clause(&scope, "created_by", &mut params));
-            if let Some(user) = user {
-                server.push_str(" AND created_by = ?");
-                params.push(user.into());
-            }
-            if let Some(needle) = needle {
-                server.push_str(" AND (title LIKE ? ESCAPE '!' OR COALESCE(content, '') LIKE ? ESCAPE '!')");
-                params.push(contains_pattern(needle).into());
-                params.push(contains_pattern(needle).into());
-            }
-            union.push_str(&server);
+                "created_by",
+                Vec::new(),
+            )
+        } else {
+            return Ok(MemberContentPage {
+                items: Vec::new(),
+                total: 0,
+            });
+        };
+        let mut sql = String::from(select);
+        sql.push_str(&scope_clause(&scope, owner, &mut params));
+        if let Some(user) = user {
+            sql.push_str(&format!(" AND {owner} = ?"));
+            params.push(user.into());
+        }
+        if let Some(needle) = needle {
+            sql.push_str(" AND (title LIKE ? ESCAPE '!' OR COALESCE(content, '') LIKE ? ESCAPE '!')");
+            params.push(contains_pattern(needle).into());
+            params.push(contains_pattern(needle).into());
         }
 
         let total: i64 = self
             .db
-            .fetch_one_scalar(&format!("SELECT COUNT(*) FROM ({union}) AS member_items"), &params)
+            .fetch_one_scalar(&format!("SELECT COUNT(*) FROM ({sql}) AS member_items"), &params)
             .await?;
         params.push(query.limit.unwrap_or(20).clamp(1, MAX_PAGE).into());
         params.push(query.offset.unwrap_or(0).max(0).into());
         let rows: Vec<(String, String, String, String, String, i64, i64)> = self
             .db
-            .fetch_all_as(
-                &format!("{union} ORDER BY updated_at DESC, id LIMIT ? OFFSET ?"),
-                &params,
-            )
+            .fetch_all_as(&format!("{sql} ORDER BY updated_at DESC, id LIMIT ? OFFSET ?"), &params)
             .await?;
         Ok(MemberContentPage {
             items: rows

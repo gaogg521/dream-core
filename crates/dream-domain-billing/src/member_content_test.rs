@@ -61,24 +61,24 @@ fn query(kind: &str) -> MemberContentQuery {
 }
 
 #[tokio::test]
-async fn a_device_mirrors_its_items_without_touching_another_device() {
+async fn a_device_mirrors_its_memory_without_touching_another_device() {
     let (svc, _pool) = service().await;
     let first = upload(
         "laptop",
         vec![
-            item("knowledge", "k1", "Plan", "v1"),
-            item("memory", "m1", "Prefers", "tea"),
+            item("memory", "m1", "Plan", "v1"),
+            item("memory", "m2", "Prefers", "tea"),
         ],
     );
     assert_eq!(svc.sync_member_content("ann", &first).await.unwrap().stored, 2);
-    svc.sync_member_content("ann", &upload("desktop", vec![item("knowledge", "k1", "Other", "x")]))
+    svc.sync_member_content("ann", &upload("desktop", vec![item("memory", "m1", "Other", "x")]))
         .await
         .unwrap();
 
-    // The same item again replaces its text instead of adding a row.
+    // The same note again replaces its text instead of adding a row.
     svc.sync_member_content(
         "ann",
-        &upload("laptop", vec![item("knowledge", "k1", "Plan", "v2 longer")]),
+        &upload("laptop", vec![item("memory", "m1", "Plan", "v2 longer")]),
     )
     .await
     .unwrap();
@@ -89,21 +89,22 @@ async fn a_device_mirrors_its_items_without_touching_another_device() {
         state
             .items
             .iter()
-            .any(|i| i.source_id == "k1" && i.content_hash == "h9")
+            .any(|i| i.source_id == "m1" && i.content_hash == "h9")
     );
 
     let removal = MemberContentSync {
         device_id: "laptop".into(),
         upsert: Vec::new(),
         remove: vec![MemberItemKey {
-            kind: "knowledge".into(),
-            source_id: "k1".into(),
+            kind: "memory".into(),
+            source_id: "m1".into(),
         }],
     };
     assert_eq!(svc.sync_member_content("ann", &removal).await.unwrap().removed, 1);
-    let listed = svc.list_member_content("boss", &query("knowledge")).await.unwrap();
-    assert_eq!(listed.total, 1);
-    assert_eq!(listed.items[0].title, "Other");
+    let listed = svc.list_member_content("boss", &query("memory")).await.unwrap();
+    let mut titles: Vec<&str> = listed.items.iter().map(|row| row.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, vec!["Other", "Prefers"]);
 }
 
 #[tokio::test]
@@ -116,8 +117,8 @@ async fn unusable_items_are_skipped_and_non_members_keep_nothing() {
             &upload(
                 "laptop",
                 vec![
-                    item("knowledge", "big", "Big", &too_long),
-                    item("secrets", "s", "Nope", "x"),
+                    item("memory", "big", "Big", &too_long),
+                    item("knowledge", "k", "A document on the device", "x"),
                     item("memory", "", "No id", "x"),
                     item("memory", "ok", "Fine", "x"),
                 ],
@@ -185,7 +186,7 @@ async fn administrators_read_within_their_scope_and_each_read_is_recorded() {
 }
 
 #[tokio::test]
-async fn personal_documents_kept_on_the_server_are_listed_beside_the_mirror() {
+async fn knowledge_is_only_the_personal_documents_kept_on_this_server() {
     let (svc, pool) = service().await;
     // Without a knowledge base the listing still answers.
     assert_eq!(
@@ -199,25 +200,27 @@ async fn personal_documents_kept_on_the_server_are_listed_beside_the_mirror() {
         "CREATE TABLE one_rag_documents (id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT, scope TEXT,
            created_by TEXT, created_at INTEGER, updated_at INTEGER DEFAULT 0);
          INSERT INTO one_rag_documents VALUES
-           ('d1', 'Ann draft', 'on server', 'personal', 'ann', 5000, 0),
+           ('d1', 'Ann draft', 'on server 100%', 'personal', 'ann', 5000, 0),
            ('d2', 'Company handbook', 'shared', 'org', 'boss', 1, 1),
-           ('d3', 'Other company', 'x', 'personal', 'stranger', 1, 1);",
+           ('d3', 'Other company', 'x', 'personal', 'stranger', 1, 1),
+           ('d4', 'Bob draft', NULL, 'personal', 'bob', 10, 20);",
     )
     .execute(&pool)
     .await
     .unwrap();
-    svc.sync_member_content("bob", &upload("pc", vec![item("knowledge", "k", "Bob local", "text")]))
-        .await
-        .unwrap();
 
     let listed = svc.list_member_content("boss", &query("knowledge")).await.unwrap();
     let titles: Vec<&str> = listed.items.iter().map(|row| row.title.as_str()).collect();
-    assert_eq!(listed.total, 2);
-    assert_eq!(titles, vec!["Ann draft", "Bob local"]);
+    assert_eq!(titles, vec!["Ann draft", "Bob draft"]);
     assert_eq!(listed.items[0].origin, "server");
+    let group = svc.list_member_content("lead", &query("knowledge")).await.unwrap();
+    assert_eq!(group.total, 1);
+    let mut found = query("knowledge");
+    found.q = Some("100%".into());
+    assert_eq!(svc.list_member_content("boss", &found).await.unwrap().total, 1);
     assert_eq!(
         svc.read_member_content("boss", "server", "d1").await.unwrap().content,
-        "on server"
+        "on server 100%"
     );
     // Only personal documents are readable through this door.
     assert!(svc.read_member_content("boss", "server", "d2").await.is_err());
