@@ -141,7 +141,7 @@ pub const MIN_LATENCY_SAMPLES: i64 = 10;
 
 #[derive(Clone)]
 pub struct BillingService {
-    db: DbPool,
+    pub(crate) db: DbPool,
     provider: Arc<dyn BillingProvider>,
     #[cfg(test)]
     test_trust: Arc<std::sync::atomic::AtomicBool>,
@@ -338,7 +338,7 @@ impl BillingService {
 
     /// Runs `sqlite_sql` or `mysql_sql` by backend — the two dialects
     /// diverge on upsert syntax only; params are shared.
-    async fn upsert(
+    pub(crate) async fn upsert(
         &self,
         sqlite_sql: &str,
         mysql_sql: &str,
@@ -2916,7 +2916,7 @@ impl BillingService {
     /// P1-1's scope split applied to CONTENT, not just metadata.
     /// The tenant a member belongs to — what an audit row about them should
     /// be filed under, so the admins who can see that tenant can find it.
-    async fn tenant_of_user(&self, user_id: &str) -> String {
+    pub(crate) async fn tenant_of_user(&self, user_id: &str) -> String {
         self.db
             .fetch_optional_scalar::<String>(
                 // Active-tenant-aware, the same read `is_billing_admin` uses:
@@ -2930,7 +2930,7 @@ impl BillingService {
             .unwrap_or_default()
     }
 
-    async fn user_in_audit_scope(&self, scope: &AuditScope, user_id: &str) -> Result<bool, BillingError> {
+    pub(crate) async fn user_in_audit_scope(&self, scope: &AuditScope, user_id: &str) -> Result<bool, BillingError> {
         let in_scope: bool = if scope.tenant_id.is_none() {
             self.db
                 .fetch_one_scalar(
@@ -2965,7 +2965,7 @@ impl BillingService {
     /// reads were written and then invisible — measured: an admin read a
     /// member's whole conversation and the audit list showed nothing.
     /// An audit trail nobody can find is not an audit trail.
-    async fn write_audit(
+    pub(crate) async fn write_audit(
         &self,
         tenant_id: &str,
         actor_user_id: &str,

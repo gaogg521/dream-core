@@ -15,6 +15,7 @@
 
 pub mod error;
 pub mod license_key;
+pub mod member_content;
 pub mod migrate;
 pub mod models;
 pub mod price_catalog;

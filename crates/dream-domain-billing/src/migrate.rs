@@ -78,6 +78,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "billing_017_conversation_questions",
         include_str!("../migrations/billing_017_conversation_questions.sql"),
     ),
+    (
+        "billing_018_member_content",
+        include_str!("../migrations/billing_018_member_content.sql"),
+    ),
 ];
 
 const MIGRATIONS_MYSQL: &[(&str, &str)] = &[
@@ -152,6 +156,10 @@ const MIGRATIONS_MYSQL: &[(&str, &str)] = &[
     (
         "billing_017_conversation_questions",
         include_str!("../migrations_mysql/billing_017_conversation_questions.sql"),
+    ),
+    (
+        "billing_018_member_content",
+        include_str!("../migrations_mysql/billing_018_member_content.sql"),
     ),
 ];
 

@@ -19,6 +19,10 @@ use dream_core_common::now_ms;
 use crate::service::{AuditMessageInput, AuditedConversationDto, ConversationAuditRequestDto};
 
 use crate::error::BillingError;
+use crate::member_content::{
+    MemberContentDetail, MemberContentPage, MemberContentQuery, MemberContentState, MemberContentSync,
+    MemberContentSyncResult,
+};
 use crate::models::{
     AgentSessionDetailDto, AgentSessionPageDto, CheckoutResultDto, ConversationCostDto, DepartmentBudgetDto,
     EnterpriseReportDto, KeyUsageDto, LicenseInfoDto, LlmCallPageDto, LlmCallPurgeResultDto, MediaAssetDto,
@@ -75,6 +79,25 @@ pub fn one_billing_routes(state: OneBillingRouterState) -> Router {
         .route(
             "/api/one/billing/audit/conversations/{conversation_id}/questions",
             get(billing_audit_list_questions),
+        )
+        // Members' personal knowledge and assistant memory, mirrored by their
+        // clients while connected; every administrator read of an item is audited.
+        .route(
+            "/api/one/billing/member-content",
+            // A batch is a handful of documents; the default 2 MB cuts it short.
+            post(billing_sync_member_content).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/one/billing/member-content/state",
+            get(billing_member_content_state),
+        )
+        .route(
+            "/api/one/billing/audit/member-content",
+            get(billing_audit_list_member_content),
+        )
+        .route(
+            "/api/one/billing/audit/member-content/{origin}/{item_id}",
+            get(billing_audit_read_member_content),
         )
         .route(
             "/api/one/billing/department-budgets",
@@ -1459,6 +1482,56 @@ async fn billing_sync_questions(
 struct ConversationQuestionsQuery {
     /// Whose conversation: ids are minted per member.
     user_id: String,
+}
+
+/// Member: apply one batch of this device's changes.
+async fn billing_sync_member_content(
+    State(state): State<OneBillingRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Json(body): Json<MemberContentSync>,
+) -> Result<Json<ApiResponse<MemberContentSyncResult>>, BillingError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.sync_member_content(&user.id, &body).await?,
+    )))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberDeviceQuery {
+    device_id: String,
+}
+
+/// Member: what the server already holds for this device.
+async fn billing_member_content_state(
+    State(state): State<OneBillingRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    axum::extract::Query(query): axum::extract::Query<MemberDeviceQuery>,
+) -> Result<Json<ApiResponse<MemberContentState>>, BillingError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.member_content_state(&user.id, &query.device_id).await?,
+    )))
+}
+
+/// Admin: members' knowledge documents or memory notes, without their text.
+async fn billing_audit_list_member_content(
+    State(state): State<OneBillingRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    axum::extract::Query(query): axum::extract::Query<MemberContentQuery>,
+) -> Result<Json<ApiResponse<MemberContentPage>>, BillingError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.list_member_content(&user.id, &query).await?,
+    )))
+}
+
+/// Admin: one item's text.
+async fn billing_audit_read_member_content(
+    State(state): State<OneBillingRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((origin, item_id)): Path<(String, String)>,
+) -> Result<Json<ApiResponse<MemberContentDetail>>, BillingError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.read_member_content(&user.id, &origin, &item_id).await?,
+    )))
 }
 
 /// Admin: what one member asked in one conversation.
