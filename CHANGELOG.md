@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.1.108](https://github.com/gaogg521/dream-core/compare/v0.1.107...v0.1.108) (2026-12-03)
+
+
+### Features
+
+* **agent:** 内置 Claude / Codex 免安装可用，用户装了更新版则用用户的 ([2b5419a](https://github.com/gaogg521/dream-core/commit/2b5419a287f1bd2975e0d9257a64379d2b550fb9))
+* **billing:** 接收成员本机知识库与记忆并供管理员查看 ([7e80d67](https://github.com/gaogg521/dream-core/commit/7e80d67713ac089ad59249b1753246b8427874df))
+* **billing:** 智能体会话收录成员自己输入的提问 ([eadbf9c](https://github.com/gaogg521/dream-core/commit/eadbf9ce7848208c29124ac1ebee867fb6631b8e))
+* **billing:** 用量汇总返回按成员、部门、模型、渠道的明细 ([f0a4bcc](https://github.com/gaogg521/dream-core/commit/f0a4bcc32b702e5a4eb0026f0f58757286608dec))
+* **devops:** expose model key suffixes to enterprise admins ([c3ca6db](https://github.com/gaogg521/dream-core/commit/c3ca6dbf392b2f9dc7c4557ef2ad9182341dbfd8))
+
+
+### Bug Fixes
+
+* **agent:** 升级用户残留的离线状态在内置版可用时作废 ([9ed5991](https://github.com/gaogg521/dream-core/commit/9ed5991ec53158b3720d90223cc9c5a0f436ff72))
+* **billing:** 成员内容只接收助手记忆，知识库只列服务器上的个人资料 ([4673207](https://github.com/gaogg521/dream-core/commit/4673207aa5aea983e2272690c18f6b37c59ab502))
+* **billing:** 缓存写入计量、客户端上报成本含缓存、用量排行带部门 ([f382264](https://github.com/gaogg521/dream-core/commit/f382264dccff91855ed73b103c2a4e5542e95639))
+* **conversation:** preserve active turns on model selection ([43fe6e9](https://github.com/gaogg521/dream-core/commit/43fe6e9b7f9afadea05ed5f1a1b68bf5f0e013ac))
+
 ## [0.1.107](https://github.com/gaogg521/dream-core/compare/v0.1.106...v0.1.107) (2026-11-26)
 
 
