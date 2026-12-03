@@ -9,9 +9,8 @@
 //! # The credential never leaves the server
 //!
 //! This is the one rule the whole design exists to enforce, so it is worth
-//! stating plainly: `api_key_encrypted` is decrypted **only** inside the model
-//! proxy (`crate::model_proxy`), on the machine that stores it. Nothing a member
-//! can call returns it, and [`ProviderChannelDto`] has no field to put it in.
+//! stating plainly: `api_key_encrypted` is decrypted on the server. The full
+//! credential has no representation in [`ProviderChannelDto`].
 //!
 //! Members instead receive a **channel token**: long-lived, revocable, and
 //! scoped to one (member, channel) pair. Deliberately not the session JWT —
@@ -49,6 +48,22 @@ use dream_core_db::db_params;
 const COLS: &str = "id, name, platform, upstream_base_url, \
                     (api_key_encrypted != '') AS has_key, models, model_settings, model_protocols, enabled, \
                     scope, team_id, visibility, created_by, created_at, updated_at";
+
+#[derive(sqlx::FromRow)]
+struct ManagedChannelRow {
+    #[sqlx(flatten)]
+    channel: ProviderChannelDto,
+    api_key_encrypted: String,
+}
+
+fn key_suffix(key: &str) -> Option<String> {
+    // Avoid showing most or all of an unusually short credential.
+    let mut chars = key.char_indices().rev();
+    let (start, _) = chars.nth(3)?;
+    chars.nth(3)?;
+    let suffix = &key[start..];
+    suffix.chars().all(|c| !c.is_control()).then(|| suffix.to_owned())
+}
 
 /// Prefix on issued tokens. Purely so a leaked string is recognisable in a log
 /// or a bug report as "a One Work channel token" and can be revoked.
@@ -361,6 +376,42 @@ impl DevopsService {
     }
 
     // -- registry ---------------------------------------------------------
+
+    /// Only explicit enterprise registry admins may see credential suffixes.
+    pub(crate) async fn list_managed_provider_channels(
+        &self,
+        viewer_user_id: &str,
+    ) -> Result<Vec<ProviderChannelDto>, DevopsError> {
+        let role = self.user_org_role(viewer_user_id).await?;
+        if !matches!(
+            role.as_deref(),
+            Some("org_admin" | "system_admin" | "admin" | "resource_admin")
+        ) {
+            return self.list_provider_channels(viewer_user_id).await;
+        }
+
+        let sql = format!("SELECT {COLS}, api_key_encrypted FROM one_provider_registry ORDER BY updated_at DESC");
+        let rows = self.db.fetch_all_as::<ManagedChannelRow>(&sql, &[]).await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |ManagedChannelRow {
+                     mut channel,
+                     api_key_encrypted,
+                 }| {
+                    // Bedrock stores a JSON document, with no single API key to show.
+                    if channel.has_key && channel.platform != "bedrock" {
+                        channel.key_suffix = self
+                            .encryption_key
+                            .as_ref()
+                            .and_then(|key| decrypt_string(&api_key_encrypted, key).ok())
+                            .and_then(|key| key_suffix(&key));
+                    }
+                    channel
+                },
+            )
+            .collect())
+    }
 
     /// Channels this viewer may see. Admins see every row; members see org-wide
     /// channels plus those bound to a project group they belong to, and only
@@ -999,6 +1050,25 @@ mod tests {
             "the credential leaked into the channel listing: {serialized}"
         );
         assert!(listed[0].has_key, "but the admin must still see that one is set");
+        assert!(listed[0].key_suffix.is_none());
+
+        let managed = svc.list_managed_provider_channels("admin1").await.unwrap();
+        assert_eq!(managed[0].key_suffix.as_deref(), Some("tial"));
+        let serialized = serde_json::to_value(&managed[0]).unwrap();
+        assert_eq!(serialized["keySuffix"], "tial");
+        assert!(!serialized.to_string().contains(SECRET));
+
+        for viewer in ["memberA", "unaffiliated"] {
+            let listed = svc.list_managed_provider_channels(viewer).await.unwrap();
+            assert_eq!(listed.len(), 1);
+            assert!(serde_json::to_value(&listed[0]).unwrap().get("keySuffix").is_none());
+        }
+    }
+
+    #[test]
+    fn key_suffix_handles_short_and_multibyte_credentials() {
+        assert_eq!(key_suffix("1234567"), None);
+        assert_eq!(key_suffix("1234甲乙丙丁").as_deref(), Some("甲乙丙丁"));
     }
 
     #[tokio::test]
@@ -1031,6 +1101,35 @@ mod tests {
             .unwrap()
             .expect("channel should still authenticate");
         assert_eq!(resolved.api_key, SECRET, "the stored credential must survive an edit");
+        let managed = svc.list_managed_provider_channels("admin1").await.unwrap();
+        assert_eq!(managed[0].key_suffix.as_deref(), Some("tial"));
+
+        svc.upsert_provider_channel(
+            Some(&created.id),
+            "corp-gateway-renamed",
+            "openai",
+            "https://gateway.corp.example",
+            Some("sk-replacement-key-abCD"),
+            r#"["gpt-image-2"]"#,
+            None,
+            None,
+            true,
+            "org",
+            None,
+            "all",
+            "admin1",
+        )
+        .await
+        .unwrap();
+
+        let managed = svc.list_managed_provider_channels("admin1").await.unwrap();
+        assert_eq!(managed[0].key_suffix.as_deref(), Some("abCD"));
+        let resolved = svc
+            .resolve_channel_for_token(&created.id, &token.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.api_key, "sk-replacement-key-abCD");
     }
 
     /// `model_protocols` round-trips through create and update, and a listing

@@ -203,10 +203,8 @@ pub struct McpRegistryDto {
 ///
 /// ⚠️ There is deliberately **no field for the credential**. The real API key
 /// lives encrypted in `one_provider_registry.api_key_encrypted` and is decrypted
-/// only inside the model proxy; it must never reach a member's machine, and the
-/// cheapest way to guarantee that is for the type carrying channels around to
-/// have nowhere to put it. `hasKey` says whether one is configured, which is
-/// all an admin UI needs to render.
+/// only on the server. The management listing may include a short suffix for
+/// authorized enterprise administrators. Regular listings expose only `hasKey`.
 #[derive(Debug, Clone, FromRow, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderChannelDto {
@@ -217,6 +215,9 @@ pub struct ProviderChannelDto {
     /// a secret, and a member needs it for nothing (they talk to the proxy).
     pub upstream_base_url: String,
     pub has_key: bool,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_suffix: Option<String>,
     /// JSON array of model names offered on this channel.
     pub models: String,
     /// JSON object of per-model settings, same shape as `providers.model_settings`.

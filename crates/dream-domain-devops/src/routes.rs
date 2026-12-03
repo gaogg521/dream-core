@@ -1591,17 +1591,27 @@ async fn put_scan_policy(
 
 // -- company model channels ------------------------------------------------
 
-/// Channels the caller may see. Members get the ones provisioned for them;
-/// admins get all of them. Never carries a credential — see `ProviderChannelDto`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListModelChannelsQuery {
+    #[serde(default)]
+    include_key_suffix: bool,
+}
+
+/// Channels the caller may see, with optional admin-only credential suffixes.
 async fn list_model_channels(
     State(state): State<OneDevopsRouterState>,
     Extension(user): Extension<CurrentUser>,
     headers: HeaderMap,
+    Query(query): Query<ListModelChannelsQuery>,
 ) -> Result<Json<ApiResponse<Vec<ProviderChannelDto>>>, DevopsError> {
     reject_if_machine_blocked(&state, &headers, &user.id).await?;
-    Ok(Json(ApiResponse::ok(
-        state.service.list_provider_channels(&user.id).await?,
-    )))
+    let channels = if query.include_key_suffix {
+        state.service.list_managed_provider_channels(&user.id).await?
+    } else {
+        state.service.list_provider_channels(&user.id).await?
+    };
+    Ok(Json(ApiResponse::ok(channels)))
 }
 
 #[derive(Deserialize)]
