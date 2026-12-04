@@ -3600,15 +3600,19 @@ mod tests {
             ("one_media_ledger_settings", "enterprise_id"),
             ("one_license_activation", "enterprise_id"),
         ] {
-            let gone: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE {column} = 'ent1'"))
-                .fetch_one(&sqlite)
-                .await
-                .unwrap();
+            let gone: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE {column} = 'ent1'"
+            )))
+            .fetch_one(&sqlite)
+            .await
+            .unwrap();
             assert_eq!(gone, 0, "{table} must have no ent1 rows left");
-            let survives: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE {column} = 'ent2'"))
-                .fetch_one(&sqlite)
-                .await
-                .unwrap();
+            let survives: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE {column} = 'ent2'"
+            )))
+            .fetch_one(&sqlite)
+            .await
+            .unwrap();
             assert_eq!(survives, 1, "{table} must not have touched ent2's row");
         }
     }

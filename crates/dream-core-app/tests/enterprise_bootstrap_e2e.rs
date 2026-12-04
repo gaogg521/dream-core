@@ -16,7 +16,10 @@ use tower::ServiceExt;
 use common::{body_json, extract_csrf_token, get_request};
 
 async fn count(pool: &sqlx::SqlitePool, sql: &str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]

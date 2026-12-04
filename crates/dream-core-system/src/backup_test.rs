@@ -155,7 +155,10 @@ async fn empty_catalog(path: &Path) -> SqlitePool {
         "providers",
         "users",
     ] {
-        pool.execute(format!("DELETE FROM {table}").as_str()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     pool.execute("PRAGMA foreign_keys=ON").await.unwrap();
     pool
@@ -200,7 +203,7 @@ async fn rows_in_archived_catalog(archive: &Path, table: &str) -> i64 {
         .connect(&sqlite_url(&dir.path().join(ARCHIVE_DB_NAME)))
         .await
         .unwrap();
-    let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM \"{table}\""))
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM \"{table}\"")))
         .fetch_one(&pool)
         .await
         .unwrap();

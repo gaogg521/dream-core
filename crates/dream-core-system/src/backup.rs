@@ -487,7 +487,7 @@ async fn prune_catalog_to_scope(catalog: &Path, scope: BackupScope) -> Result<()
         if keep.contains(&table) || !table_exists(&mut conn, table).await? {
             continue;
         }
-        sqlx::query(&format!("DELETE FROM {}", quote_ident(table)))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {}", quote_ident(table))))
             .execute(&mut *conn)
             .await
             .map_err(|error| SystemError::Internal(format!("Could not trim {table} from the backup: {error}")))?;
@@ -543,10 +543,12 @@ async fn merge_catalog(live: &SqlitePool, staged: &Path, scope: BackupScope) -> 
         .map_err(|error| SystemError::Internal(format!("Could not prepare the catalog for restore: {error}")))?;
 
     let staged_path = staged.to_string_lossy().replace('\'', "''");
-    let attached = sqlx::query(&format!("ATTACH DATABASE '{staged_path}' AS backup"))
-        .execute(&mut *conn)
-        .await
-        .map_err(|error| SystemError::Internal(format!("Could not open the backup catalog: {error}")));
+    let attached = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ATTACH DATABASE '{staged_path}' AS backup"
+    )))
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| SystemError::Internal(format!("Could not open the backup catalog: {error}")));
 
     let result = match attached {
         Err(error) => Err(error),
@@ -701,7 +703,10 @@ async fn plan_reference_remap(
                  JOIN backup.\"{table}\" AS backup_t ON {join}
                  WHERE main_t.\"{key}\" <> backup_t.\"{key}\""
             );
-            let rows = match sqlx::query(&sql).fetch_all(&mut *live).await {
+            let rows = match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .fetch_all(&mut *live)
+                .await
+            {
                 Ok(rows) => rows,
                 // A key this build cannot compare must not fail the restore:
                 // the merge still works, the children are just swept as before.
@@ -743,9 +748,9 @@ async fn apply_reference_remap(
             // constraint. A plain UPDATE turned that collision into a rolled
             // back restore and a 500, which is the failure this whole change
             // set exists to remove.
-            let affected = sqlx::query(&format!(
+            let affected = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE OR IGNORE main.\"{child_table}\" SET \"{child_column}\" = ? WHERE \"{child_column}\" = ?"
-            ))
+            )))
             .bind(new)
             .bind(old)
             .execute(&mut *live)
@@ -762,7 +767,7 @@ async fn apply_reference_remap(
 
 /// The single-column primary key of a table, if it has one.
 async fn primary_key_column(conn: &mut sqlx::SqliteConnection, table: &str) -> Result<Option<String>, SystemError> {
-    let rows = sqlx::query(&format!("PRAGMA main.table_info(\"{table}\")"))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA main.table_info(\"{table}\")")))
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| SystemError::Internal(format!("Could not read the schema of {table}: {error}")))?;
@@ -777,7 +782,7 @@ async fn primary_key_column(conn: &mut sqlx::SqliteConnection, table: &str) -> R
 /// Unique indexes that are NOT the primary key — the business keys a merge can
 /// collide on, and therefore the ones whose collision destroys a local row.
 async fn unique_business_keys(conn: &mut sqlx::SqliteConnection, table: &str) -> Result<Vec<Vec<String>>, SystemError> {
-    let indexes = sqlx::query(&format!("PRAGMA main.index_list(\"{table}\")"))
+    let indexes = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA main.index_list(\"{table}\")")))
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| SystemError::Internal(format!("Could not read the indexes of {table}: {error}")))?;
@@ -793,7 +798,7 @@ async fn unique_business_keys(conn: &mut sqlx::SqliteConnection, table: &str) ->
         if unique == 0 || origin == "pk" || name.is_empty() {
             continue;
         }
-        let info = sqlx::query(&format!("PRAGMA main.index_info(\"{name}\")"))
+        let info = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA main.index_info(\"{name}\")")))
             .fetch_all(&mut *conn)
             .await
             .map_err(|error| SystemError::Internal(format!("Could not read index {name}: {error}")))?;
@@ -822,10 +827,12 @@ async fn referencing_columns(
         if table.is_empty() || table.starts_with("sqlite_") {
             continue;
         }
-        let keys = sqlx::query(&format!("PRAGMA main.foreign_key_list(\"{table}\")"))
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|error| SystemError::Internal(format!("Could not read the foreign keys of {table}: {error}")))?;
+        let keys = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA main.foreign_key_list(\"{table}\")"
+        )))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| SystemError::Internal(format!("Could not read the foreign keys of {table}: {error}")))?;
         for key in keys {
             let target: String = key.try_get(2).unwrap_or_default();
             if target != parent {
@@ -889,10 +896,10 @@ async fn sweep_orphans(
 
         for (table, rowids) in by_table {
             let list = rowids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-            let affected = sqlx::query(&format!(
+            let affected = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM main.{} WHERE rowid IN ({list})",
                 quote_ident(&table)
-            ))
+            )))
             .execute(&mut *conn)
             .await
             .map_err(|error| SystemError::Internal(format!("Could not clean up unusable rows in {table}: {error}")))?
@@ -914,9 +921,9 @@ async fn read_data_secret(conn: &mut sqlx::SqliteConnection, schema: &str) -> Re
     if !columns.iter().any(|column| column == "data_secret") {
         return Ok(String::new());
     }
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT data_secret FROM {schema}.users WHERE data_secret IS NOT NULL AND data_secret <> '' LIMIT 1"
-    ))
+    )))
     .fetch_optional(&mut *conn)
     .await
     .map_err(|error| SystemError::Internal(format!("Could not read the data secret: {error}")))?;
@@ -1002,9 +1009,9 @@ async fn rekey_restored_secrets(
         if !table_exists(&mut *live, table).await? {
             continue;
         }
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT rowid, \"{column}\" FROM main.\"{table}\" WHERE \"{column}\" IS NOT NULL AND \"{column}\" <> ''"
-        ))
+        )))
         .fetch_all(&mut *live)
         .await
         .map_err(|error| SystemError::Internal(format!("Could not read {table} to re-key it: {error}")))?;
@@ -1030,11 +1037,11 @@ async fn rekey_restored_secrets(
             };
             let resealed = encrypt_by_format(*format, &plaintext, &to)
                 .map_err(|error| SystemError::Internal(format!("Could not re-key {table}: {error}")))?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE main.{} SET {} = ? WHERE rowid = ?",
                 quote_ident(table),
                 quote_ident(column)
-            ))
+            )))
             .bind(resealed)
             .bind(rowid)
             .execute(&mut *live)
@@ -1133,9 +1140,9 @@ async fn merge_tables(
         // converge, not fail on a duplicate. `OR IGNORE` where the key was
         // dropped, so an already-present row is kept as it is.
         let conflict = if surrogate.is_some() { "OR IGNORE" } else { "OR REPLACE" };
-        let affected = sqlx::query(&format!(
+        let affected = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT {conflict} INTO main.\"{table}\" ({columns}) SELECT {columns} FROM backup.\"{table}\""
-        ))
+        )))
         .execute(&mut *live)
         .await
         .map_err(|error| SystemError::Internal(format!("Could not restore {table}: {error}")))?
@@ -1153,7 +1160,7 @@ async fn merge_tables(
 /// does: it runs between an ATTACH and its DETACH, and those live on one
 /// connection.
 async fn surrogate_key_column(conn: &mut sqlx::SqliteConnection, table: &str) -> Result<Option<String>, SystemError> {
-    let rows = sqlx::query(&format!("PRAGMA main.table_info(\"{table}\")"))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA main.table_info(\"{table}\")")))
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| SystemError::Internal(format!("Could not read the schema of {table}: {error}")))?;
@@ -1179,7 +1186,7 @@ async fn column_names(
     schema: &str,
     table: &str,
 ) -> Result<Vec<String>, SystemError> {
-    let rows = sqlx::query(&format!("PRAGMA {schema}.table_info(\"{table}\")"))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA {schema}.table_info(\"{table}\")")))
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| SystemError::Internal(format!("Could not read the schema of {table}: {error}")))?;

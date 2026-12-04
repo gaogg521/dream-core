@@ -39,7 +39,10 @@ async fn create_raw_legacy_backend(path: &Path, user_id: &str, messages_have_hid
         "CREATE TABLE acp_session (conversation_id TEXT PRIMARY KEY, agent_backend TEXT NOT NULL, agent_source TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT, session_status TEXT NOT NULL DEFAULT 'idle', session_config TEXT NOT NULL DEFAULT '{}', last_active_at INTEGER, suspended_at INTEGER)",
     ];
     for statement in statements {
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, created_at, updated_at) VALUES (?, ?, NULL, '', 1, 1)",

@@ -52,7 +52,10 @@ async fn should_run_user_scope_repair(conn: &mut sqlx::SqliteConnection) -> Resu
 async fn evaluate_user_scope_guards(conn: &mut sqlx::SqliteConnection) -> Result<Vec<GuardViolation>, DbError> {
     let mut violations = Vec::new();
     for (check, count_sql) in GUARD_COUNT_QUERIES {
-        match sqlx::query_scalar::<_, i64>(count_sql).fetch_one(&mut *conn).await {
+        match sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.to_string()))
+            .fetch_one(&mut *conn)
+            .await
+        {
             Ok(count) => {
                 if count > 0 {
                     violations.push(GuardViolation { check, count });
@@ -88,7 +91,10 @@ fn is_missing_object_error(err: &sqlx::Error) -> bool {
 /// (the statement is not applicable to the current schema). See
 /// [`is_missing_object_error`].
 async fn exec_repair(conn: &mut sqlx::SqliteConnection, sql: &str) -> Result<(), DbError> {
-    match sqlx::query(sql).execute(&mut *conn).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(&mut *conn)
+        .await
+    {
         Ok(_) => Ok(()),
         Err(e) if is_missing_object_error(&e) => Ok(()),
         Err(e) => Err(DbError::Query(e)),
@@ -398,7 +404,10 @@ mod tests {
             "CREATE TABLE team_tasks (id TEXT PRIMARY KEY, team_id TEXT)",
             "CREATE TABLE assistant_sessions (id TEXT PRIMARY KEY, user_id TEXT, conversation_id TEXT)",
         ] {
-            sqlx::query(ddl).execute(&mut *c).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(ddl.to_string()))
+                .execute(&mut *c)
+                .await
+                .unwrap();
         }
         sqlx::query("INSERT INTO conversations (id, user_id) VALUES ('c1','system_default_user')")
             .execute(&mut *c)

@@ -227,9 +227,13 @@ fn expired_token(jwt_service: &JwtService, secret: &str, user_id: &str, username
     validation.validate_exp = false;
     validation.validate_aud = false;
 
-    let mut claims = decode::<TokenPayload>(&token, &DecodingKey::from_secret(secret.as_bytes()), &validation)
-        .unwrap()
-        .claims;
+    let mut claims = decode::<TokenPayload>(
+        &token,
+        &DecodingKey::from_secret(secret.as_bytes()).unwrap(),
+        &validation,
+    )
+    .unwrap()
+    .claims;
 
     claims.iat = 1000;
     claims.exp = 1001;
@@ -237,7 +241,7 @@ fn expired_token(jwt_service: &JwtService, secret: &str, user_id: &str, username
     encode(
         &Header::default(),
         &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap()
 }

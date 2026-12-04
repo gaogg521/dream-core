@@ -395,7 +395,7 @@ impl IConversationRepository for SqliteConversationRepository {
             set_parts.join(", ")
         );
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for bind in &binds {
             query = bind_value(query, bind);
         }
@@ -466,7 +466,7 @@ impl IConversationRepository for SqliteConversationRepository {
              LIMIT ?"
         );
 
-        let mut query = sqlx::query_as::<_, ConversationRow>(&sql);
+        let mut query = sqlx::query_as::<_, ConversationRow>(sqlx::AssertSqlSafe(sql.as_str()));
         for bind in &binds {
             query = bind_value_as(query, bind);
         }
@@ -897,7 +897,7 @@ impl IConversationRepository for SqliteConversationRepository {
             set_parts.join(", ")
         );
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for bind in &binds {
             query = bind_value(query, bind);
         }
@@ -1400,9 +1400,9 @@ enum BindValue {
 
 /// Binds a `BindValue` to a raw `sqlx::query::Query`.
 fn bind_value<'q>(
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     val: &'q BindValue,
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     match val {
         BindValue::Str(s) => query.bind(s.as_str()),
         BindValue::OptStr(s) => query.bind(s.as_deref()),
@@ -1414,9 +1414,9 @@ fn bind_value<'q>(
 
 /// Binds a `BindValue` to a `sqlx::query::QueryAs`.
 fn bind_value_as<'q, T>(
-    query: sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments>,
     val: &'q BindValue,
-) -> sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments> {
     match val {
         BindValue::Str(s) => query.bind(s.as_str()),
         BindValue::OptStr(s) => query.bind(s.as_deref()),
@@ -1464,7 +1464,7 @@ fn build_count_sql(user_id: &str, filters: &ConversationFilters) -> (String, Vec
 
 /// Executes a dynamic count query.
 async fn execute_count(pool: &SqlitePool, sql: &str, binds: &[BindValue]) -> Result<u64, DbError> {
-    let mut query = sqlx::query_as::<_, (i64,)>(sql);
+    let mut query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql.to_string()));
     for bind in binds {
         query = bind_value_as(query, bind);
     }

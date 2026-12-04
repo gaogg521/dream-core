@@ -12,6 +12,10 @@
 //!
 //! New enterprise service queries after P3-3 go through these helpers instead
 //! of raw `sqlx::query` so the backend dispatch has one home.
+//!
+//! SQL is application-owned here: interpolate only fixed fragments or quoted
+//! schema identifiers; pass all request values separately through `DbValue`.
+//! SQLx 0.9 requires `AssertSqlSafe` at this audited dispatch boundary.
 
 use sqlx::mysql::MySqlArguments;
 use sqlx::sqlite::SqliteArguments;
@@ -32,7 +36,7 @@ pub enum DbValue {
 }
 
 impl DbValue {
-    fn push_sqlite(&self, args: &mut SqliteArguments<'_>) {
+    fn push_sqlite(&self, args: &mut SqliteArguments) {
         match self {
             DbValue::Text(v) => args.add(v.clone()).expect("encode DbValue"),
             DbValue::Int(v) => args.add(*v).expect("encode DbValue"),
@@ -195,7 +199,10 @@ impl DbPool {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                let rows = sqlx::query_with(sql, args).execute(pool).await?.rows_affected();
+                let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql.to_string()), args)
+                    .execute(pool)
+                    .await?
+                    .rows_affected();
                 Ok(rows)
             }
             DbPool::MySql(pool) => {
@@ -203,7 +210,10 @@ impl DbPool {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                let rows = sqlx::query_with(sql, args).execute(pool).await?.rows_affected();
+                let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql.to_string()), args)
+                    .execute(pool)
+                    .await?
+                    .rows_affected();
                 Ok(rows)
             }
         }
@@ -225,7 +235,7 @@ impl DbPool {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                sqlx::query_as_with::<Sqlite, T, SqliteArguments>(sql, args)
+                sqlx::query_as_with::<Sqlite, T, SqliteArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_optional(pool)
                     .await
             }
@@ -234,7 +244,7 @@ impl DbPool {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                sqlx::query_as_with::<MySql, T, MySqlArguments>(sql, args)
+                sqlx::query_as_with::<MySql, T, MySqlArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_optional(pool)
                     .await
             }
@@ -270,7 +280,7 @@ impl DbPool {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                sqlx::query_as_with::<Sqlite, T, SqliteArguments>(sql, args)
+                sqlx::query_as_with::<Sqlite, T, SqliteArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_all(pool)
                     .await
             }
@@ -279,7 +289,7 @@ impl DbPool {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                sqlx::query_as_with::<MySql, T, MySqlArguments>(sql, args)
+                sqlx::query_as_with::<MySql, T, MySqlArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_all(pool)
                     .await
             }
@@ -302,7 +312,7 @@ impl DbPool {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                sqlx::query_scalar_with::<Sqlite, S, SqliteArguments>(sql, args)
+                sqlx::query_scalar_with::<Sqlite, S, SqliteArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_optional(pool)
                     .await
             }
@@ -311,7 +321,7 @@ impl DbPool {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                sqlx::query_scalar_with::<MySql, S, MySqlArguments>(sql, args)
+                sqlx::query_scalar_with::<MySql, S, MySqlArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_optional(pool)
                     .await
             }
@@ -350,7 +360,7 @@ impl DbPool {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                sqlx::query_scalar_with::<Sqlite, S, SqliteArguments>(sql, args)
+                sqlx::query_scalar_with::<Sqlite, S, SqliteArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_all(pool)
                     .await
             }
@@ -359,7 +369,7 @@ impl DbPool {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                sqlx::query_scalar_with::<MySql, S, MySqlArguments>(sql, args)
+                sqlx::query_scalar_with::<MySql, S, MySqlArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_all(pool)
                     .await
             }
@@ -406,7 +416,10 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                let rows = sqlx::query_with(sql, args).execute(&mut **tx).await?.rows_affected();
+                let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql.to_string()), args)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected();
                 Ok(rows)
             }
             DbTxInner::MySql(tx) => {
@@ -414,7 +427,10 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                let rows = sqlx::query_with(sql, args).execute(&mut **tx).await?.rows_affected();
+                let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql.to_string()), args)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected();
                 Ok(rows)
             }
         }
@@ -434,7 +450,7 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                sqlx::query_as_with::<Sqlite, T, SqliteArguments>(sql, args)
+                sqlx::query_as_with::<Sqlite, T, SqliteArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_optional(&mut **tx)
                     .await
             }
@@ -443,7 +459,7 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                sqlx::query_as_with::<MySql, T, MySqlArguments>(sql, args)
+                sqlx::query_as_with::<MySql, T, MySqlArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_optional(&mut **tx)
                     .await
             }
@@ -464,7 +480,7 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                sqlx::query_as_with::<Sqlite, T, SqliteArguments>(sql, args)
+                sqlx::query_as_with::<Sqlite, T, SqliteArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_all(&mut **tx)
                     .await
             }
@@ -473,7 +489,7 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                sqlx::query_as_with::<MySql, T, MySqlArguments>(sql, args)
+                sqlx::query_as_with::<MySql, T, MySqlArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_all(&mut **tx)
                     .await
             }
@@ -496,7 +512,7 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                sqlx::query_scalar_with::<Sqlite, S, SqliteArguments>(sql, args)
+                sqlx::query_scalar_with::<Sqlite, S, SqliteArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_optional(&mut **tx)
                     .await
             }
@@ -505,7 +521,7 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                sqlx::query_scalar_with::<MySql, S, MySqlArguments>(sql, args)
+                sqlx::query_scalar_with::<MySql, S, MySqlArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_optional(&mut **tx)
                     .await
             }
@@ -544,7 +560,7 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_sqlite(&mut args);
                 }
-                sqlx::query_scalar_with::<Sqlite, S, SqliteArguments>(sql, args)
+                sqlx::query_scalar_with::<Sqlite, S, SqliteArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_all(&mut **tx)
                     .await
             }
@@ -553,7 +569,7 @@ impl DbTx<'_> {
                 for p in params {
                     p.push_mysql(&mut args);
                 }
-                sqlx::query_scalar_with::<MySql, S, MySqlArguments>(sql, args)
+                sqlx::query_scalar_with::<MySql, S, MySqlArguments>(sqlx::AssertSqlSafe(sql.to_string()), args)
                     .fetch_all(&mut **tx)
                     .await
             }
@@ -565,8 +581,14 @@ impl DbTx<'_> {
     /// legal on both protocols).
     pub async fn execute_raw(&mut self, sql: &str) -> Result<u64, sqlx::Error> {
         match &mut self.inner {
-            DbTxInner::Sqlite(tx) => Ok(sqlx::raw_sql(sql).execute(&mut **tx).await?.rows_affected()),
-            DbTxInner::MySql(tx) => Ok(sqlx::raw_sql(sql).execute(&mut **tx).await?.rows_affected()),
+            DbTxInner::Sqlite(tx) => Ok(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()),
+            DbTxInner::MySql(tx) => Ok(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()),
         }
     }
 

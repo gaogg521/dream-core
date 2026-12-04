@@ -369,7 +369,7 @@ impl MfaStore for SqliteMfaStore {
              AND status = 'active' AND mfa_enabled = 1 AND mfa_secret_cipher = ? \
              AND (mfa_last_step IS NULL OR mfa_last_step < ?)"
         };
-        let mut query = sqlx::query(update);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(update.to_string()));
         if enrolled {
             query = query.bind(secret_cipher).bind(now_ms());
         }

@@ -135,7 +135,8 @@ impl JwtService {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes())
+                .map_err(|e| AuthError::TokenInvalid(format!("Invalid signing key: {e}")))?,
         )
         .map_err(|e| AuthError::TokenInvalid(format!("JWT encoding failed: {e}")))
     }
@@ -158,11 +159,16 @@ impl JwtService {
         validation.set_issuer(&[JWT_ISSUER]);
         validation.set_audience(&[JWT_AUDIENCE]);
 
-        let token_data = decode::<TokenPayload>(token, &DecodingKey::from_secret(secret.as_bytes()), &validation)
-            .map_err(|e| match e.kind() {
-                jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::TokenExpired,
-                _ => AuthError::TokenInvalid(format!("JWT verification failed: {e}")),
-            })?;
+        let token_data = decode::<TokenPayload>(
+            token,
+            &DecodingKey::from_secret(secret.as_bytes())
+                .map_err(|e| AuthError::TokenInvalid(format!("Invalid verification key: {e}")))?,
+            &validation,
+        )
+        .map_err(|e| match e.kind() {
+            jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::TokenExpired,
+            _ => AuthError::TokenInvalid(format!("JWT verification failed: {e}")),
+        })?;
 
         Ok(token_data.claims)
     }
@@ -214,12 +220,14 @@ impl JwtService {
     /// Try to extract the expiry time from a token without rejecting expired tokens.
     fn extract_expiry(&self, token: &str) -> Option<u64> {
         let secret = self.secret.read().ok()?;
-        let mut validation = Validation::default();
-        validation.validate_exp = false;
+        let mut validation = Validation {
+            validate_exp: false,
+            ..Validation::default()
+        };
         validation.set_issuer(&[JWT_ISSUER]);
         validation.set_audience(&[JWT_AUDIENCE]);
 
-        decode::<TokenPayload>(token, &DecodingKey::from_secret(secret.as_bytes()), &validation)
+        decode::<TokenPayload>(token, &DecodingKey::from_secret(secret.as_bytes()).ok()?, &validation)
             .ok()
             .map(|data| data.claims.exp)
     }
@@ -363,7 +371,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         drop(secret);
@@ -446,7 +454,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         drop(secret);

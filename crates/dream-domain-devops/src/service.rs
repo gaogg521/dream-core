@@ -4656,7 +4656,7 @@ mod tests {
             "SELECT d.title FROM one_rag_chunks c JOIN one_rag_documents d ON d.id = c.document_id WHERE {}",
             DevopsService::member_visibility_where("d.")
         );
-        let titles: Vec<String> = sqlx::query_scalar(&sql)
+        let titles: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .bind("memberA")
             .fetch_all(svc.db.sqlite())
             .await
@@ -4796,7 +4796,7 @@ mod tests {
                     "SELECT d.title FROM one_rag_chunks c JOIN one_rag_documents d ON d.id = c.document_id WHERE {}",
                     predicate.unwrap()
                 );
-                let mut q = sqlx::query_scalar::<_, String>(&sql);
+                let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str()));
                 for bind in &binds {
                     q = q.bind(bind);
                 }
@@ -5694,10 +5694,10 @@ mod tests {
         .unwrap();
 
         let indexed = || async {
-            sqlx::query_scalar::<_, i64>(&format!(
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM {} WHERE content MATCH '\"merger\"'",
                 crate::retrieval::FTS_TABLE
-            ))
+            )))
             .fetch_one(svc.db.sqlite())
             .await
             .unwrap()

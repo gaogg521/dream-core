@@ -569,7 +569,7 @@ async fn align_line_ending_only_checksums(conn: &mut sqlx::SqliteConnection) -> 
         // Only a line-ending difference may be papered over. The stored row
         // keeps the checksum, not the text, so compare by re-hashing the
         // shipped migration in both renderings.
-        let shipped_lf = normalize_line_endings(migration.sql.as_bytes());
+        let shipped_lf = normalize_line_endings(migration.sql.as_str().as_bytes());
         let stored_matches_lf = {
             use sha2::{Digest, Sha384};
             let mut hasher = Sha384::new();
@@ -975,7 +975,7 @@ mod tests {
         // checkout.
         let mut rewritten = 0usize;
         for migration in DB_MIGRATOR.iter() {
-            let lf = normalize_line_endings(migration.sql.as_bytes());
+            let lf = normalize_line_endings(migration.sql.as_str().as_bytes());
             let other = if *migration.checksum == sqlx_checksum(&lf)[..] {
                 sqlx_checksum(&to_crlf(&lf))
             } else {

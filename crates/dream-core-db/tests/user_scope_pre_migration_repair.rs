@@ -35,10 +35,14 @@ async fn build_v41_db(path: &Path, seed: &[&str]) {
         ignore_missing: false,
         locking: true,
         no_tx: false,
+        ..Migrator::DEFAULT
     };
     migrator.run(&pool).await.unwrap();
     for sql in seed {
-        sqlx::query(sql).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&pool).await.ok();
     pool.close().await;

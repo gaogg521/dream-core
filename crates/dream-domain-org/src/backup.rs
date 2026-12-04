@@ -207,7 +207,7 @@ async fn table_columns(pool: &DbPool, table: &str) -> Result<Option<Vec<String>>
     // request, so interpolating them is safe (PRAGMA takes no bind parameters).
     match pool.backend() {
         DbBackend::Sqlite => {
-            let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
                 .fetch_all(pool.sqlite())
                 .await?;
             if rows.is_empty() {
@@ -273,13 +273,13 @@ async fn export_table(pool: &DbPool, table: &str) -> Result<Option<TableRows>, O
         }
     };
     let raw_rows: Vec<String> = match pool.backend() {
-        DbBackend::Sqlite => sqlx::query(&sql)
+        DbBackend::Sqlite => sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(pool.sqlite())
             .await?
             .into_iter()
             .map(|r| r.try_get("row_json"))
             .collect::<Result<_, _>>()?,
-        DbBackend::MySql => sqlx::query(&sql)
+        DbBackend::MySql => sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(pool.mysql())
             .await?
             .into_iter()

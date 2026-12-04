@@ -126,7 +126,7 @@ impl IChannelRepository for SqliteChannelRepository {
         );
 
         let now = dream_core_common::now_ms();
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
 
         if let Some(ref status) = params.status {
             query = query.bind(status);

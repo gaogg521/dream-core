@@ -1160,11 +1160,13 @@ mod tests {
     }
 
     async fn registry_row(pool: &sqlx::SqlitePool, table: &str, name: &str) -> Option<(String, String, i64)> {
-        sqlx::query_as::<_, (String, String, i64)>(&format!("SELECT id, origin, published FROM {table} WHERE name = ?"))
-            .bind(name)
-            .fetch_optional(pool)
-            .await
-            .unwrap()
+        sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, origin, published FROM {table} WHERE name = ?"
+        )))
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
     }
 
     #[tokio::test]

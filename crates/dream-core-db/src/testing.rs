@@ -37,7 +37,7 @@ impl MySqlTestDb {
     /// behind (harmless on an ephemeral server).
     pub async fn cleanup(self) -> Result<(), sqlx::Error> {
         let admin = MySqlPool::connect(&self.server_url).await?;
-        sqlx::query(&format!("DROP DATABASE IF EXISTS `{}`", self.name))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS `{}`", self.name)))
             .execute(&admin)
             .await?;
         admin.close().await;
@@ -67,9 +67,9 @@ pub async fn mysql_test_pool() -> Option<MySqlTestDb> {
     let admin = MySqlPool::connect(&server_url)
         .await
         .expect("connect to DREAM_TEST_MYSQL_URL server");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs"
-    ))
+    )))
     .execute(&admin)
     .await
     .expect("create per-test database");

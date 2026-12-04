@@ -48,31 +48,37 @@ pub async fn run_ledgered_migrations(pool: &DbPool, ledger: &str, set: Migration
 }
 
 async fn run_sqlite(pool: &SqlitePool, ledger: &str, migrations: &[(&str, &str)]) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {ledger} (\
              name TEXT PRIMARY KEY,\
              applied_at INTEGER NOT NULL\
          )"
-    ))
+    )))
     .execute(pool)
     .await?;
 
     for (name, sql) in migrations {
-        let applied: bool = sqlx::query_scalar(&format!("SELECT COUNT(*) > 0 FROM {ledger} WHERE name = ?"))
-            .bind(name)
-            .fetch_one(pool)
-            .await?;
+        let applied: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) > 0 FROM {ledger} WHERE name = ?"
+        )))
+        .bind(name)
+        .fetch_one(pool)
+        .await?;
         if applied {
             continue;
         }
 
         let mut tx = pool.begin().await?;
-        sqlx::raw_sql(sql).execute(&mut *tx).await?;
-        sqlx::query(&format!("INSERT INTO {ledger} (name, applied_at) VALUES (?, ?)"))
-            .bind(name)
-            .bind(dream_core_common::now_ms())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
             .execute(&mut *tx)
             .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {ledger} (name, applied_at) VALUES (?, ?)"
+        )))
+        .bind(name)
+        .bind(dream_core_common::now_ms())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         tracing::info!(migration = name, "migration applied (sqlite)");
     }
@@ -81,20 +87,22 @@ async fn run_sqlite(pool: &SqlitePool, ledger: &str, migrations: &[(&str, &str)]
 }
 
 async fn run_mysql(pool: &MySqlPool, ledger: &str, migrations: &[(&str, &str)]) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {ledger} (\
              name VARCHAR(255) PRIMARY KEY,\
              applied_at BIGINT NOT NULL\
          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs"
-    ))
+    )))
     .execute(pool)
     .await?;
 
     for (name, sql) in migrations {
-        let applied: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {ledger} WHERE name = ?"))
-            .bind(name)
-            .fetch_one(pool)
-            .await?;
+        let applied: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {ledger} WHERE name = ?"
+        )))
+        .bind(name)
+        .fetch_one(pool)
+        .await?;
         if applied > 0 {
             continue;
         }
@@ -103,12 +111,16 @@ async fn run_mysql(pool: &MySqlPool, ledger: &str, migrations: &[(&str, &str)]) 
         // Multi-statement bodies (the norm for our migration files) ride on
         // the MySQL text protocol's multi-statement capability — fine for
         // parameterless raw SQL, which is all migration bodies ever contain.
-        sqlx::raw_sql(sql).execute(&mut *tx).await?;
-        sqlx::query(&format!("INSERT INTO {ledger} (name, applied_at) VALUES (?, ?)"))
-            .bind(name)
-            .bind(dream_core_common::now_ms())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
             .execute(&mut *tx)
             .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {ledger} (name, applied_at) VALUES (?, ?)"
+        )))
+        .bind(name)
+        .bind(dream_core_common::now_ms())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         tracing::info!(migration = name, "migration applied (mysql)");
     }

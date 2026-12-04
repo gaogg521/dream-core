@@ -52,7 +52,8 @@ impl OfficeConfig {
         jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             config,
-            &EncodingKey::from_secret(&self.secret),
+            &EncodingKey::from_secret(&self.secret)
+                .map_err(|_| DevopsError::Internal("invalid Office signing key".into()))?,
         )
         .map_err(|_| DevopsError::Internal("could not sign Office editor configuration".into()))
     }
@@ -71,7 +72,8 @@ impl OfficeConfig {
         jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             claims,
-            &EncodingKey::from_secret(&self.capability_key()),
+            &EncodingKey::from_secret(&self.capability_key())
+                .map_err(|_| DevopsError::Internal("invalid Office capability key".into()))?,
         )
         .map_err(|_| DevopsError::Internal("could not sign Office file capability".into()))
     }
@@ -81,10 +83,14 @@ impl OfficeConfig {
         validation.leeway = 0;
         validation.set_audience(&[purpose]);
         validation.set_issuer(&["onework-knowledge-office"]);
-        let claims =
-            jsonwebtoken::decode::<OfficeTicket>(token, &DecodingKey::from_secret(&self.capability_key()), &validation)
-                .map_err(|_| DevopsError::Forbidden("invalid or expired Office file capability".into()))?
-                .claims;
+        let claims = jsonwebtoken::decode::<OfficeTicket>(
+            token,
+            &DecodingKey::from_secret(&self.capability_key())
+                .map_err(|_| DevopsError::Forbidden("invalid Office capability key".into()))?,
+            &validation,
+        )
+        .map_err(|_| DevopsError::Forbidden("invalid or expired Office file capability".into()))?
+        .claims;
         claims.validate()?;
         Ok(claims)
     }
@@ -95,10 +101,14 @@ impl OfficeConfig {
         validation.required_spec_claims.clear();
         validation.validate_exp = false;
         validation.validate_aud = false;
-        let value =
-            jsonwebtoken::decode::<serde_json::Value>(token, &DecodingKey::from_secret(&self.secret), &validation)
-                .map_err(|_| DevopsError::Forbidden("invalid Office callback signature".into()))?
-                .claims;
+        let value = jsonwebtoken::decode::<serde_json::Value>(
+            token,
+            &DecodingKey::from_secret(&self.secret)
+                .map_err(|_| DevopsError::Forbidden("invalid Office verification key".into()))?,
+            &validation,
+        )
+        .map_err(|_| DevopsError::Forbidden("invalid Office callback signature".into()))?
+        .claims;
         Ok(value.get("payload").cloned().unwrap_or(value))
     }
 

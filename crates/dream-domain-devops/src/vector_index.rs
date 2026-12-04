@@ -289,9 +289,9 @@ impl VectorIndex {
 
 /// `(newest seq, oldest seq)` in the change log; `(0, 0)` when empty.
 async fn log_bounds(pool: &DbPool) -> Result<(i64, i64), DevopsError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT COALESCE(MAX(seq), 0) AS newest, COALESCE(MIN(seq), 0) AS oldest FROM {CHANGE_LOG}"
-    ))
+    )))
     .fetch_one(pool.sqlite())
     .await
     .map_err(|e| DevopsError::Internal(format!("vector index log read failed: {e}")))?;

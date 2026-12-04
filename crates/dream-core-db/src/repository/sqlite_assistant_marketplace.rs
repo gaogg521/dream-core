@@ -85,7 +85,7 @@ impl IAssistantMarketplaceRepository for SqliteAssistantMarketplaceRepository {
 
         let placeholders = std::iter::repeat_n("?", keep_ids.len()).collect::<Vec<_>>().join(",");
         let sql = format!("DELETE FROM assistant_marketplace_personas WHERE id NOT IN ({placeholders})");
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in keep_ids {
             q = q.bind(*id);
         }

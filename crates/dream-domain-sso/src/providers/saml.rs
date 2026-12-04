@@ -128,7 +128,13 @@ fn service_provider(config: &SamlProviderConfig) -> Result<Saml<saml_rs::Sp>, Ss
         signing_certificate: Some(CertificatePem::new(config.sp_certificate_pem.as_str())),
         ..Credentials::default()
     };
-    let mut validation = SpValidationPolicy::strict();
+    // Preserve the former strict preset: the new recommended preset allows
+    // unsigned assertions and missing audiences, which is not acceptable here.
+    let mut validation = SpValidationPolicy {
+        assertions: saml_rs::AssertionSignaturePolicy::RequireSigned,
+        audience: saml_rs::AudienceValidationPolicy::Validate,
+        ..SpValidationPolicy::recommended()
+    };
     // Strictly verify incoming assertions/responses. Signed AuthnRequests are
     // required because this configuration requires the administrator to supply
     // the SP private key and certificate.
