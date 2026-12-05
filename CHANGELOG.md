@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.109](https://github.com/gaogg521/dream-core/compare/v0.1.108...v0.1.109) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** resolve fourteen Core dependency vulnerabilities ([7fc3566](https://github.com/gaogg521/dream-core/commit/7fc35662cbc75d41bf7e4911f7132995e85d336f))
+
 ## [0.1.108](https://github.com/gaogg521/dream-core/compare/v0.1.107...v0.1.108) (2026-12-03)
 
 
