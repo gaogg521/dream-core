@@ -5,5 +5,5 @@ pub mod provider_health;
 pub mod remote;
 
 pub use agent::AgentService;
-pub use availability::AgentAvailabilityFeedbackPort;
+pub use availability::{AgentAvailabilityFeedbackPort, BridgeConfigRepos};
 pub use remote::RemoteAgentService;

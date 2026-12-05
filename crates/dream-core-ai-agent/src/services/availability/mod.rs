@@ -14,6 +14,10 @@ use crate::error::AgentError;
 use crate::protocol::custom_agent_probe;
 use crate::registry::{AgentRegistry, guidance_for_snapshot_error_code};
 
+mod builtin_auth;
+
+pub use builtin_auth::BridgeConfigRepos;
+
 #[async_trait::async_trait]
 pub trait AgentAvailabilityFeedbackPort: Send + Sync {
     async fn record_session_success(&self, user_id: &str, agent_id: &str) -> Result<(), AgentError>;
@@ -46,6 +50,8 @@ pub struct AgentAvailabilityService {
     // Used to decide dream (built-in, no external CLI) availability: it is
     // usable only when at least one model provider is configured & enabled.
     provider_repo: Arc<dyn IProviderRepository>,
+    // Bridge configs make a builtin claude/codex row usable without a sign-in.
+    bridges: Option<BridgeConfigRepos>,
 }
 
 impl AgentAvailabilityService {
@@ -53,7 +59,13 @@ impl AgentAvailabilityService {
         Self {
             registry,
             provider_repo,
+            bridges: None,
         }
+    }
+
+    pub fn with_bridge_configs(mut self, bridges: BridgeConfigRepos) -> Self {
+        self.bridges = Some(bridges);
+        self
     }
 
     pub async fn list_management_rows(&self, user_id: &str) -> Result<Vec<AgentManagementRow>, AgentError> {
@@ -77,6 +89,7 @@ impl AgentAvailabilityService {
             &meta,
             user_id,
             AgentSnapshotCheckKind::Manual,
+            self.bridges.as_ref(),
         )
         .await;
         self.persist_snapshot_for_user(user_id, id, &snapshot).await?;
@@ -196,6 +209,7 @@ async fn run_probe(
     meta: &AgentMetadata,
     user_id: &str,
     kind: AgentSnapshotCheckKind,
+    bridges: Option<&BridgeConfigRepos>,
 ) -> AvailabilitySnapshot {
     let started_at = now_ms();
     let start = Instant::now();
@@ -216,38 +230,50 @@ async fn run_probe(
         // the user is explicitly waiting and large Node CLIs load slowly.
         match crate::cli_probe::validate_with_budget(meta, crate::cli_probe::CLI_VERSION_RECHECK_TIMEOUT).await {
             Ok(success) => {
-                // A session may run the user's own install, whose version is
-                // out of our hands. The probe already ran `--version` for the
-                // integrity check, so reporting it costs no extra process.
-                //
-                // Reported HERE and not only mid-conversation: this is where the
-                // user is deciding whether to rely on the agent, and the
-                // session-time notice arrives long after that choice is made.
-                let drift = direct_cli_program(meta).and_then(|cli| {
-                    success
-                        .reported_version
-                        .as_deref()
-                        .and_then(|reported| dream_core_session::version_drift(cli, reported))
-                        // An install older than the shipped copy is not the one
-                        // sessions run, so warning about its age would mislead.
-                        .filter(|drift| {
-                            drift.code != "version_drift_older" || crate::cli_probe::bundled_executable(meta).is_none()
-                        })
-                });
-                match drift {
-                    // Status stays ONLINE — the agent works. The code rides the
-                    // error_code column because that is what the UI translates,
-                    // and `last_success_at` keys off `status`, not the code, so
-                    // a drifting agent is still recorded as a success.
-                    Some(drift) => {
-                        guidance = Some(drift.guidance);
-                        (
-                            AgentSnapshotCheckStatus::Online,
-                            Some(drift.code.to_owned()),
-                            Some(drift.detail),
-                        )
+                // `--version` only proves the binary starts. Without a sign-in
+                // (or an active bridge) the first message fails, so ask the CLI
+                // whether it can start a session before calling it ONLINE.
+                if let Some(message) = builtin_auth::not_signed_in_reason(meta, bridges).await {
+                    (
+                        AgentSnapshotCheckStatus::Offline,
+                        Some("auth_required".to_owned()),
+                        Some(message),
+                    )
+                } else {
+                    // A session may run the user's own install, whose version is
+                    // out of our hands. The probe already ran `--version` for the
+                    // integrity check, so reporting it costs no extra process.
+                    //
+                    // Reported HERE and not only mid-conversation: this is where the
+                    // user is deciding whether to rely on the agent, and the
+                    // session-time notice arrives long after that choice is made.
+                    let drift = direct_cli_program(meta).and_then(|cli| {
+                        success
+                            .reported_version
+                            .as_deref()
+                            .and_then(|reported| dream_core_session::version_drift(cli, reported))
+                            // An install older than the shipped copy is not the one
+                            // sessions run, so warning about its age would mislead.
+                            .filter(|drift| {
+                                drift.code != "version_drift_older"
+                                    || crate::cli_probe::bundled_executable(meta).is_none()
+                            })
+                    });
+                    match drift {
+                        // Status stays ONLINE — the agent works. The code rides the
+                        // error_code column because that is what the UI translates,
+                        // and `last_success_at` keys off `status`, not the code, so
+                        // a drifting agent is still recorded as a success.
+                        Some(drift) => {
+                            guidance = Some(drift.guidance);
+                            (
+                                AgentSnapshotCheckStatus::Online,
+                                Some(drift.code.to_owned()),
+                                Some(drift.detail),
+                            )
+                        }
+                        None => (AgentSnapshotCheckStatus::Online, None, None),
                     }
-                    None => (AgentSnapshotCheckStatus::Online, None, None),
                 }
             }
             Err(failure) => (
@@ -668,6 +694,7 @@ mod tests {
             &meta,
             "system_default_user",
             AgentSnapshotCheckKind::Manual,
+            None,
         )
         .await;
 
@@ -934,6 +961,7 @@ mod tests {
             &meta,
             TEST_USER_ID,
             AgentSnapshotCheckKind::Manual,
+            None,
         )
         .await;
         assert_eq!(snapshot.status, "offline");

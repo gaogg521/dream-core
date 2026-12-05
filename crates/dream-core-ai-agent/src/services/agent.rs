@@ -21,7 +21,7 @@ use dream_core_api_types::{
 use dream_core_db::IProviderRepository;
 use dream_core_realtime::EventBroadcaster;
 
-use super::availability::{AgentAvailabilityFeedbackPort, AgentAvailabilityService};
+use super::availability::{AgentAvailabilityFeedbackPort, AgentAvailabilityService, BridgeConfigRepos};
 use super::provider_health::ProviderHealthCheckService;
 use crate::error::AgentError;
 use crate::registry::AgentRegistry;
@@ -40,9 +40,13 @@ impl AgentService {
         provider_repo: Arc<dyn IProviderRepository>,
         encryption_key: [u8; 32],
         data_dir: PathBuf,
+        bridges: Option<BridgeConfigRepos>,
     ) -> Arc<Self> {
         let provider_health = ProviderHealthCheckService::new(provider_repo.clone(), encryption_key, data_dir.clone());
-        let availability = AgentAvailabilityService::new(registry.clone(), provider_repo);
+        let mut availability = AgentAvailabilityService::new(registry.clone(), provider_repo);
+        if let Some(bridges) = bridges {
+            availability = availability.with_bridge_configs(bridges);
+        }
         Arc::new(Self {
             registry,
             broadcaster,

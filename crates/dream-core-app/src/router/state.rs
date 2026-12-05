@@ -53,7 +53,9 @@ pub(super) fn employee_assistant_dependencies(
     Arc::new(Adapter(service))
 }
 
-use dream_core_ai_agent::{AgentRouterState, AgentService, RemoteAgentRouterState, RemoteAgentService};
+use dream_core_ai_agent::{
+    AgentRouterState, AgentService, BridgeConfigRepos, RemoteAgentRouterState, RemoteAgentService,
+};
 use dream_core_assistant::{
     AssistantAgentCatalogPort, AssistantError, AssistantRouterState, AssistantService, BuiltinAssistantRegistry,
     materialize_marketplace_personas, refresh_unedited_installed_personas, snapshot_catalog_rules,
@@ -360,12 +362,17 @@ pub async fn build_module_states(
     let pool = services.database.pool().clone();
     let provider_repo: Arc<dyn IProviderRepository> = Arc::new(SqliteProviderRepository::new(pool.clone()));
     let encryption_key = derive_encryption_key(&services.data_secret_raw);
+    let bridges = BridgeConfigRepos {
+        codex: Arc::new(SqliteCodexBridgeConfigRepository::new(pool.clone())),
+        claude: Arc::new(SqliteClaudeBridgeConfigRepository::new(pool)),
+    };
     let agent_service = AgentService::new(
         services.agent_registry.clone(),
         services.event_bus.clone(),
         provider_repo,
         encryption_key,
         services.data_dir.clone(),
+        Some(bridges),
     );
     services
         .conversation_service

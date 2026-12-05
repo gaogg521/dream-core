@@ -80,6 +80,12 @@ pub(crate) fn command_name(meta: &AgentMetadata) -> Option<&str> {
         .or(meta.command.as_deref())
 }
 
+/// The executable a session of this row runs: the shipped copy for a builtin
+/// row, otherwise the command resolved on `$PATH`.
+pub(crate) fn probe_path(meta: &AgentMetadata) -> Option<PathBuf> {
+    bundled_executable(meta).or_else(|| resolve_command_path(command_name(meta)?))
+}
+
 /// The copy of claude / codex that ships inside the app's managed ACP adapter.
 ///
 /// Sessions of the builtin rows run this executable, so a machine without the
