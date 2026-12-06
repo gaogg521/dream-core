@@ -92,6 +92,26 @@ pub trait IConversationRepository: Send + Sync {
         params: &MessagePageParams,
     ) -> Result<MessagePageResult, DbError>;
 
+    /// Like [`Self::list_messages_page`], but only messages whose `type` is one of
+    /// `types` (an empty slice means every type).
+    ///
+    /// The paging flags describe the *filtered* history. The default implementation
+    /// filters the unfiltered page in memory, which is enough for stand-ins that
+    /// hold a handful of rows; the SQLite repository filters in the query.
+    async fn list_messages_page_of_types(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        params: &MessagePageParams,
+        types: &[String],
+    ) -> Result<MessagePageResult, DbError> {
+        let mut page = self.list_messages_page(user_id, conv_id, params).await?;
+        if !types.is_empty() {
+            page.items.retain(|row| types.contains(&row.r#type));
+        }
+        Ok(page)
+    }
+
     /// Returns a single message scoped to a conversation.
     async fn get_message(
         &self,

@@ -4,7 +4,7 @@ use dream_core_ai_agent::{AgentError, IWorkerTaskManager};
 use dream_core_api_types::{
     CloneConversationRequest, CreateConversationRequest, ListMessagesQuery, SearchMessagesQuery, WebSocketMessage,
 };
-use dream_core_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_prefixed_id, now_ms};
+use dream_core_common::{AgentKillReason, ConversationStatus, MessageType, TimestampMs, generate_prefixed_id, now_ms};
 use dream_core_conversation::skill_resolver::SkillResolver;
 use dream_core_conversation::{ConversationError, ConversationService};
 use dream_core_db::models::MessageRow;
@@ -342,6 +342,117 @@ async fn t8_5_conversation_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(err, ConversationError::NotFound { .. }));
+}
+
+/// Text turns interleaved with tool calls, the shape of a long agent task.
+fn make_typed_message(conv_id: &str, message_type: &str, index: i64) -> MessageRow {
+    let mut message = make_message(conv_id, &format!("{message_type} {index}"), index * 100);
+    message.r#type = message_type.to_string();
+    message
+}
+
+#[tokio::test]
+async fn t8_10_types_filter_returns_only_those_types_and_pages_over_them() {
+    let (svc, repo, _b) = setup().await;
+    let conv = svc.create(USER_ID, make_create_req()).await.unwrap();
+    for i in 0..30 {
+        let message_type = if i % 6 == 0 { "text" } else { "tool_call" };
+        repo.insert_message(USER_ID, &make_typed_message(&conv.id, message_type, i))
+            .await
+            .unwrap();
+    }
+
+    // 5 text messages (i = 0, 6, 12, 18, 24) among 30.
+    let first = svc
+        .list_messages(
+            USER_ID,
+            &conv.id,
+            ListMessagesQuery {
+                limit: Some(3),
+                types: Some("text".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.items.len(), 3);
+    assert!(first.items.iter().all(|item| item.r#type == MessageType::Text));
+    assert!(first.has_more_before);
+    assert!(
+        !first.has_more_after,
+        "tool calls after the last text message are not 'more'"
+    );
+
+    let older = svc
+        .list_messages(
+            USER_ID,
+            &conv.id,
+            ListMessagesQuery {
+                limit: Some(3),
+                before: first.oldest_cursor.clone(),
+                types: Some("text".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(older.items.len(), 2);
+    assert!(older.items.iter().all(|item| item.r#type == MessageType::Text));
+    assert!(!older.has_more_before);
+}
+
+#[tokio::test]
+async fn t8_11_types_filter_absent_or_blank_returns_every_type() {
+    let (svc, repo, _b) = setup().await;
+    let conv = svc.create(USER_ID, make_create_req()).await.unwrap();
+    for (i, message_type) in ["text", "tool_call", "thinking"].into_iter().enumerate() {
+        repo.insert_message(USER_ID, &make_typed_message(&conv.id, message_type, i as i64))
+            .await
+            .unwrap();
+    }
+
+    for types in [None, Some(String::new()), Some(" , ".to_string())] {
+        let page = svc
+            .list_messages(
+                USER_ID,
+                &conv.id,
+                ListMessagesQuery {
+                    types,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn t8_12_types_filter_rejects_malformed_values_with_a_clear_error() {
+    let (svc, _repo, _b) = setup().await;
+    let conv = svc.create(USER_ID, make_create_req()).await.unwrap();
+
+    for (types, fragment) in [
+        ("text; DROP TABLE messages", "invalid message type"),
+        ("Text", "invalid message type"),
+        ("a,b,c,d,e,f,g,h,i", "at most 8"),
+    ] {
+        let err = svc
+            .list_messages(
+                USER_ID,
+                &conv.id,
+                ListMessagesQuery {
+                    types: Some(types.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ConversationError::BadRequest { reason } if reason.contains(fragment)),
+            "types={types:?} gave {err:?}"
+        );
+    }
 }
 
 #[tokio::test]

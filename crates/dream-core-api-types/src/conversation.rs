@@ -308,6 +308,9 @@ pub struct ListMessagesQuery {
     pub after: Option<String>,
     pub anchor_message_id: Option<String>,
     pub content_mode: Option<String>,
+    /// Comma-separated message `type`s to return (for example `text`). Absent or
+    /// empty means every type. Paging cursors and `has_more_*` follow the filter.
+    pub types: Option<String>,
 }
 
 /// Body for `PATCH /api/conversations/:id/artifacts/:artifact_id`.

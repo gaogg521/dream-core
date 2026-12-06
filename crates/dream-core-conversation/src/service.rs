@@ -3395,6 +3395,43 @@ fn effective_message_limit(limit: Option<u32>) -> u32 {
     }
 }
 
+/// Most distinct message types one request may ask for.
+const MAX_MESSAGE_TYPE_FILTERS: usize = 8;
+
+/// Parse the `types` query value: a comma-separated list of message `type`s.
+///
+/// Empty or absent means "every type" (an empty vector). Names are restricted to
+/// lowercase ASCII letters, digits and `_`, which is what stored types look like,
+/// so a malformed value is a clear 400 rather than a silently empty page.
+fn parse_message_type_filter(raw: Option<&str>) -> Result<Vec<String>, ConversationError> {
+    let mut types: Vec<String> = Vec::new();
+    for name in raw
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let valid = name.len() <= 40
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+        if !valid {
+            return Err(ConversationError::bad_request(format!(
+                "types contains an invalid message type: {name:?}"
+            )));
+        }
+        if !types.iter().any(|existing| existing == name) {
+            types.push(name.to_owned());
+        }
+    }
+    if types.len() > MAX_MESSAGE_TYPE_FILTERS {
+        return Err(ConversationError::bad_request(format!(
+            "types accepts at most {MAX_MESSAGE_TYPE_FILTERS} message types"
+        )));
+    }
+    Ok(types)
+}
+
 fn message_locator_count(query: &ListMessagesQuery) -> usize {
     usize::from(query.before.is_some())
         + usize::from(query.after.is_some())
@@ -3439,10 +3476,17 @@ impl ConversationService {
         };
         let compact_content = matches!(query.content_mode.as_deref(), Some("compact"));
 
-        let page = self
-            .conversation_repo
-            .list_messages_page(user_id, conversation_id, &MessagePageParams { limit, direction })
-            .await?;
+        let types = parse_message_type_filter(query.types.as_deref())?;
+        let params = MessagePageParams { limit, direction };
+        let page = if types.is_empty() {
+            self.conversation_repo
+                .list_messages_page(user_id, conversation_id, &params)
+                .await?
+        } else {
+            self.conversation_repo
+                .list_messages_page_of_types(user_id, conversation_id, &params, &types)
+                .await?
+        };
 
         let mut compacted_count = 0usize;
         let mut total_original_content_bytes = 0usize;

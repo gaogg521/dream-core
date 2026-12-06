@@ -207,24 +207,29 @@ impl SqliteConversationRepository {
         user_id: &str,
         conv_id: &str,
         cursor: &MessagePageCursor,
+        types: &[String],
     ) -> Result<bool, DbError> {
-        let exists: i64 = sqlx::query_scalar(
+        let type_clause = type_filter_sql(types);
+        let sql = format!(
             "SELECT EXISTS( \
                 SELECT 1 FROM messages m \
                 INNER JOIN conversations c ON c.id = m.conversation_id \
                 WHERE c.user_id = ? \
                   AND m.conversation_id = ? \
                   AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
-                  AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
-             )",
-        )
-        .bind(user_id)
-        .bind(conv_id)
-        .bind(cursor.created_at)
-        .bind(cursor.created_at)
-        .bind(&cursor.id)
-        .fetch_one(&self.pool)
-        .await?;
+                  AND m.type NOT IN ('cron_trigger', 'skill_suggest'){type_clause} \
+             )"
+        );
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .bind(conv_id)
+            .bind(cursor.created_at)
+            .bind(cursor.created_at)
+            .bind(&cursor.id);
+        for message_type in types {
+            query = query.bind(message_type.as_str());
+        }
+        let exists: i64 = query.fetch_one(&self.pool).await?;
 
         Ok(exists != 0)
     }
@@ -234,24 +239,29 @@ impl SqliteConversationRepository {
         user_id: &str,
         conv_id: &str,
         cursor: &MessagePageCursor,
+        types: &[String],
     ) -> Result<bool, DbError> {
-        let exists: i64 = sqlx::query_scalar(
+        let type_clause = type_filter_sql(types);
+        let sql = format!(
             "SELECT EXISTS( \
                 SELECT 1 FROM messages m \
                 INNER JOIN conversations c ON c.id = m.conversation_id \
                 WHERE c.user_id = ? \
                   AND m.conversation_id = ? \
                   AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
-                  AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
-             )",
-        )
-        .bind(user_id)
-        .bind(conv_id)
-        .bind(cursor.created_at)
-        .bind(cursor.created_at)
-        .bind(&cursor.id)
-        .fetch_one(&self.pool)
-        .await?;
+                  AND m.type NOT IN ('cron_trigger', 'skill_suggest'){type_clause} \
+             )"
+        );
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .bind(conv_id)
+            .bind(cursor.created_at)
+            .bind(cursor.created_at)
+            .bind(&cursor.id);
+        for message_type in types {
+            query = query.bind(message_type.as_str());
+        }
+        let exists: i64 = query.fetch_one(&self.pool).await?;
 
         Ok(exists != 0)
     }
@@ -261,6 +271,7 @@ impl SqliteConversationRepository {
         user_id: &str,
         conv_id: &str,
         items: Vec<MessageRow>,
+        types: &[String],
     ) -> Result<MessagePageResult, DbError> {
         let Some(first) = items.first() else {
             return Ok(MessagePageResult {
@@ -275,10 +286,10 @@ impl SqliteConversationRepository {
             .map(MessagePageCursor::from)
             .unwrap_or(first_cursor.clone());
         let has_more_before = self
-            .visible_message_exists_before(user_id, conv_id, &first_cursor)
+            .visible_message_exists_before(user_id, conv_id, &first_cursor, types)
             .await?;
         let has_more_after = self
-            .visible_message_exists_after(user_id, conv_id, &last_cursor)
+            .visible_message_exists_after(user_id, conv_id, &last_cursor, types)
             .await?;
 
         Ok(MessagePageResult {
@@ -286,6 +297,149 @@ impl SqliteConversationRepository {
             has_more_before,
             has_more_after,
         })
+    }
+
+    /// One cursor page of messages, optionally restricted to the given `type`s.
+    ///
+    /// An empty `types` means every visible type. The filter applies to the page
+    /// *and* to `has_more_before` / `has_more_after`, so a caller walking a
+    /// filtered history never sees a "more" flag that only unfiltered rows satisfy.
+    async fn list_messages_page_filtered(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        params: &MessagePageParams,
+        types: &[String],
+    ) -> Result<MessagePageResult, DbError> {
+        self.ensure_conversation_for_user(user_id, conv_id).await?;
+        let limit = params.limit.max(1) as i64;
+        let fetch_limit = limit + 1;
+
+        let mut rows = match &params.direction {
+            MessagePageDirection::InitialLatest => {
+                let mut rows = self
+                    .fetch_message_window(user_id, conv_id, None, types, fetch_limit)
+                    .await?;
+                rows.truncate(limit as usize);
+                rows.reverse();
+                rows
+            }
+            MessagePageDirection::Before { cursor } => {
+                let mut rows = self
+                    .fetch_message_window(user_id, conv_id, Some((cursor, WindowSide::Before)), types, fetch_limit)
+                    .await?;
+                rows.truncate(limit as usize);
+                rows.reverse();
+                rows
+            }
+            MessagePageDirection::After { cursor } => {
+                let mut rows = self
+                    .fetch_message_window(user_id, conv_id, Some((cursor, WindowSide::After)), types, fetch_limit)
+                    .await?;
+                rows.truncate(limit as usize);
+                rows
+            }
+            MessagePageDirection::Anchor { message_id } => {
+                let anchor = sqlx::query_as::<_, MessageRow>(
+                    "SELECT m.* FROM messages m \
+                     INNER JOIN conversations c ON c.id = m.conversation_id \
+                     WHERE c.user_id = ? \
+                       AND m.conversation_id = ? \
+                       AND m.id = ? \
+                       AND m.type NOT IN ('cron_trigger', 'skill_suggest')",
+                )
+                .bind(user_id)
+                .bind(conv_id)
+                .bind(message_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or_else(|| DbError::NotFound(format!("Message '{message_id}' not found")))?;
+
+                let side_limit = limit;
+                let anchor_cursor = MessagePageCursor::from(&anchor);
+                let mut before = self
+                    .fetch_message_window(
+                        user_id,
+                        conv_id,
+                        Some((&anchor_cursor, WindowSide::Before)),
+                        types,
+                        side_limit,
+                    )
+                    .await?;
+                before.reverse();
+
+                let after = self
+                    .fetch_message_window(
+                        user_id,
+                        conv_id,
+                        Some((&anchor_cursor, WindowSide::After)),
+                        types,
+                        side_limit,
+                    )
+                    .await?;
+
+                let before_target = ((limit - 1) / 2).max(0) as usize;
+                let after_target = (limit as usize).saturating_sub(1 + before_target);
+                let mut before_take = before.len().min(before_target);
+                let mut after_take = after.len().min(after_target);
+                let mut remaining = (limit as usize).saturating_sub(1 + before_take + after_take);
+                if remaining > 0 {
+                    let extra_after = (after.len() - after_take).min(remaining);
+                    after_take += extra_after;
+                    remaining -= extra_after;
+                }
+                if remaining > 0 {
+                    before_take += (before.len() - before_take).min(remaining);
+                }
+
+                let before_start = before.len().saturating_sub(before_take);
+                let mut rows = before[before_start..].to_vec();
+                rows.push(anchor);
+                rows.extend(after.into_iter().take(after_take));
+                rows
+            }
+        };
+        rows.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        self.page_with_flags(user_id, conv_id, rows, types).await
+    }
+
+    /// Up to `limit` visible messages on one side of `cursor` (or the newest ones
+    /// when there is no cursor), nearest first: newest-first for the latest page and
+    /// `Before`, oldest-first for `After`.
+    async fn fetch_message_window(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        cursor: Option<(&MessagePageCursor, WindowSide)>,
+        types: &[String],
+        limit: i64,
+    ) -> Result<Vec<MessageRow>, DbError> {
+        let (cursor_clause, order) = match cursor {
+            None => ("", "DESC"),
+            Some((_, WindowSide::Before)) => (" AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))", "DESC"),
+            Some((_, WindowSide::After)) => (" AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?))", "ASC"),
+        };
+        let type_clause = type_filter_sql(types);
+        let sql = format!(
+            "SELECT m.* FROM messages m \
+              INNER JOIN conversations c ON c.id = m.conversation_id \
+              WHERE c.user_id = ? \
+                AND m.conversation_id = ?{cursor_clause} \
+                AND m.type NOT IN ('cron_trigger', 'skill_suggest'){type_clause} \
+              ORDER BY m.created_at {order}, m.id {order} \
+              LIMIT ?"
+        );
+
+        let mut query = sqlx::query_as::<_, MessageRow>(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .bind(conv_id);
+        if let Some((cursor, _)) = cursor {
+            query = query.bind(cursor.created_at).bind(cursor.created_at).bind(&cursor.id);
+        }
+        for message_type in types {
+            query = query.bind(message_type.as_str());
+        }
+        Ok(query.bind(limit).fetch_all(&self.pool).await?)
     }
 }
 
@@ -684,154 +838,17 @@ impl IConversationRepository for SqliteConversationRepository {
         conv_id: &str,
         params: &MessagePageParams,
     ) -> Result<MessagePageResult, DbError> {
-        self.ensure_conversation_for_user(user_id, conv_id).await?;
-        let limit = params.limit.max(1) as i64;
-        let fetch_limit = limit + 1;
+        self.list_messages_page_filtered(user_id, conv_id, params, &[]).await
+    }
 
-        let mut rows = match &params.direction {
-            MessagePageDirection::InitialLatest => {
-                let mut rows = sqlx::query_as::<_, MessageRow>(
-                    "SELECT m.* FROM messages m \
-                      INNER JOIN conversations c ON c.id = m.conversation_id \
-                      WHERE c.user_id = ? \
-                        AND m.conversation_id = ? \
-                        AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
-                      ORDER BY m.created_at DESC, m.id DESC \
-                      LIMIT ?",
-                )
-                .bind(user_id)
-                .bind(conv_id)
-                .bind(fetch_limit)
-                .fetch_all(&self.pool)
-                .await?;
-                rows.truncate(limit as usize);
-                rows.reverse();
-                rows
-            }
-            MessagePageDirection::Before { cursor } => {
-                let mut rows = sqlx::query_as::<_, MessageRow>(
-                    "SELECT m.* FROM messages m \
-                      INNER JOIN conversations c ON c.id = m.conversation_id \
-                      WHERE c.user_id = ? \
-                        AND m.conversation_id = ? \
-                        AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
-                        AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
-                      ORDER BY m.created_at DESC, m.id DESC \
-                      LIMIT ?",
-                )
-                .bind(user_id)
-                .bind(conv_id)
-                .bind(cursor.created_at)
-                .bind(cursor.created_at)
-                .bind(&cursor.id)
-                .bind(fetch_limit)
-                .fetch_all(&self.pool)
-                .await?;
-                rows.truncate(limit as usize);
-                rows.reverse();
-                rows
-            }
-            MessagePageDirection::After { cursor } => {
-                let mut rows = sqlx::query_as::<_, MessageRow>(
-                    "SELECT m.* FROM messages m \
-                      INNER JOIN conversations c ON c.id = m.conversation_id \
-                      WHERE c.user_id = ? \
-                        AND m.conversation_id = ? \
-                        AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
-                        AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
-                      ORDER BY m.created_at ASC, m.id ASC \
-                      LIMIT ?",
-                )
-                .bind(user_id)
-                .bind(conv_id)
-                .bind(cursor.created_at)
-                .bind(cursor.created_at)
-                .bind(&cursor.id)
-                .bind(fetch_limit)
-                .fetch_all(&self.pool)
-                .await?;
-                rows.truncate(limit as usize);
-                rows
-            }
-            MessagePageDirection::Anchor { message_id } => {
-                let anchor = sqlx::query_as::<_, MessageRow>(
-                    "SELECT m.* FROM messages m \
-                     INNER JOIN conversations c ON c.id = m.conversation_id \
-                     WHERE c.user_id = ? \
-                       AND m.conversation_id = ? \
-                       AND m.id = ? \
-                       AND m.type NOT IN ('cron_trigger', 'skill_suggest')",
-                )
-                .bind(user_id)
-                .bind(conv_id)
-                .bind(message_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or_else(|| DbError::NotFound(format!("Message '{message_id}' not found")))?;
-
-                let side_limit = limit;
-                let mut before = sqlx::query_as::<_, MessageRow>(
-                    "SELECT m.* FROM messages m \
-                      INNER JOIN conversations c ON c.id = m.conversation_id \
-                      WHERE c.user_id = ? \
-                        AND m.conversation_id = ? \
-                        AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
-                        AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
-                      ORDER BY m.created_at DESC, m.id DESC \
-                      LIMIT ?",
-                )
-                .bind(user_id)
-                .bind(conv_id)
-                .bind(anchor.created_at)
-                .bind(anchor.created_at)
-                .bind(&anchor.id)
-                .bind(side_limit)
-                .fetch_all(&self.pool)
-                .await?;
-                before.reverse();
-
-                let after = sqlx::query_as::<_, MessageRow>(
-                    "SELECT m.* FROM messages m \
-                      INNER JOIN conversations c ON c.id = m.conversation_id \
-                      WHERE c.user_id = ? \
-                        AND m.conversation_id = ? \
-                        AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
-                        AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
-                      ORDER BY m.created_at ASC, m.id ASC \
-                      LIMIT ?",
-                )
-                .bind(user_id)
-                .bind(conv_id)
-                .bind(anchor.created_at)
-                .bind(anchor.created_at)
-                .bind(&anchor.id)
-                .bind(side_limit)
-                .fetch_all(&self.pool)
-                .await?;
-
-                let before_target = ((limit - 1) / 2).max(0) as usize;
-                let after_target = (limit as usize).saturating_sub(1 + before_target);
-                let mut before_take = before.len().min(before_target);
-                let mut after_take = after.len().min(after_target);
-                let mut remaining = (limit as usize).saturating_sub(1 + before_take + after_take);
-                if remaining > 0 {
-                    let extra_after = (after.len() - after_take).min(remaining);
-                    after_take += extra_after;
-                    remaining -= extra_after;
-                }
-                if remaining > 0 {
-                    before_take += (before.len() - before_take).min(remaining);
-                }
-
-                let before_start = before.len().saturating_sub(before_take);
-                let mut rows = before[before_start..].to_vec();
-                rows.push(anchor);
-                rows.extend(after.into_iter().take(after_take));
-                rows
-            }
-        };
-        rows.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        self.page_with_flags(user_id, conv_id, rows).await
+    async fn list_messages_page_of_types(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        params: &MessagePageParams,
+        types: &[String],
+    ) -> Result<MessagePageResult, DbError> {
+        self.list_messages_page_filtered(user_id, conv_id, params, types).await
     }
 
     async fn get_message(&self, user_id: &str, conv_id: &str, message_id: &str) -> Result<Option<MessageRow>, DbError> {
@@ -1396,6 +1413,22 @@ enum BindValue {
     Bool(bool),
     I64(i64),
     OptI64(Option<i64>),
+}
+
+/// Which side of a cursor a message window lies on.
+#[derive(Clone, Copy)]
+enum WindowSide {
+    Before,
+    After,
+}
+
+/// ` AND m.type IN (?, ?, ..)` for a non-empty filter, nothing for an empty one.
+/// Only placeholders are generated here; the type names themselves are bound.
+fn type_filter_sql(types: &[String]) -> String {
+    if types.is_empty() {
+        return String::new();
+    }
+    format!(" AND m.type IN ({})", vec!["?"; types.len()].join(", "))
 }
 
 /// Binds a `BindValue` to a raw `sqlx::query::Query`.
@@ -2149,6 +2182,198 @@ mod tests {
         );
         assert!(!older.has_more_before);
         assert!(older.has_more_after);
+    }
+
+    /// A conversation shaped like a long agent task: every fifth message is text,
+    /// the rest are tool calls and thinking. Timestamps are 1000, 2000, ...
+    async fn seed_mixed_history(repo: &SqliteConversationRepository, conv: &ConversationRow, count: i64) {
+        for i in 0..count {
+            let mut msg = sample_message(&conv.id);
+            msg.id = format!("m{:03}", i + 1);
+            msg.msg_id = Some(msg.id.clone());
+            msg.r#type = match i % 5 {
+                0 => "text",
+                1 | 3 => "thinking",
+                _ => "tool_call",
+            }
+            .to_string();
+            msg.created_at = (i + 1) * 1000;
+            repo.insert_message(&conv.user_id, &msg).await.unwrap();
+        }
+    }
+
+    fn text_only() -> Vec<String> {
+        vec!["text".to_string()]
+    }
+
+    #[tokio::test]
+    async fn type_filter_returns_only_requested_types_and_pages_over_them() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        // 20 messages -> text at m001, m006, m011, m016.
+        seed_mixed_history(&repo, &conv, 20).await;
+
+        let latest = repo
+            .list_messages_page_of_types(
+                &conv.user_id,
+                &conv.id,
+                &MessagePageParams {
+                    limit: 3,
+                    direction: MessagePageDirection::InitialLatest,
+                },
+                &text_only(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            latest.items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m006", "m011", "m016"]
+        );
+        assert!(latest.items.iter().all(|m| m.r#type == "text"));
+        // m001 is a text message older than the page, so there is more to read; the
+        // tool calls after m016 do not count as "more after" for a text-only walk.
+        assert!(latest.has_more_before);
+        assert!(!latest.has_more_after);
+
+        let older = repo
+            .list_messages_page_of_types(
+                &conv.user_id,
+                &conv.id,
+                &MessagePageParams {
+                    limit: 3,
+                    direction: MessagePageDirection::Before {
+                        cursor: MessagePageCursor::from(&latest.items[0]),
+                    },
+                },
+                &text_only(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            older.items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m001"]
+        );
+        assert!(
+            !older.has_more_before,
+            "only filtered messages decide whether history continues"
+        );
+        assert!(older.has_more_after);
+    }
+
+    #[tokio::test]
+    async fn type_filter_walk_reaches_every_matching_message_exactly_once() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        seed_mixed_history(&repo, &conv, 53).await;
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut direction = MessagePageDirection::InitialLatest;
+        loop {
+            let page = repo
+                .list_messages_page_of_types(
+                    &conv.user_id,
+                    &conv.id,
+                    &MessagePageParams { limit: 4, direction },
+                    &text_only(),
+                )
+                .await
+                .unwrap();
+            let mut ids: Vec<String> = page.items.iter().map(|m| m.id.clone()).collect();
+            ids.extend(seen);
+            seen = ids;
+            if !page.has_more_before {
+                break;
+            }
+            direction = MessagePageDirection::Before {
+                cursor: MessagePageCursor::from(&page.items[0]),
+            };
+        }
+
+        let expected: Vec<String> = (0..53)
+            .filter(|i| i % 5 == 0)
+            .map(|i| format!("m{:03}", i + 1))
+            .collect();
+        assert_eq!(seen, expected);
+    }
+
+    #[tokio::test]
+    async fn type_filter_accepts_several_types_and_an_empty_filter_means_all() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        seed_mixed_history(&repo, &conv, 10).await;
+        let params = MessagePageParams {
+            limit: 50,
+            direction: MessagePageDirection::InitialLatest,
+        };
+
+        let two = repo
+            .list_messages_page_of_types(
+                &conv.user_id,
+                &conv.id,
+                &params,
+                &["text".to_string(), "thinking".to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(two.items.iter().all(|m| m.r#type == "text" || m.r#type == "thinking"));
+        assert_eq!(two.items.len(), 6); // 2 text + 4 thinking out of 10
+
+        let all = repo
+            .list_messages_page_of_types(&conv.user_id, &conv.id, &params, &[])
+            .await
+            .unwrap();
+        assert_eq!(all.items.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn type_filter_anchor_window_stays_within_the_filter() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        seed_mixed_history(&repo, &conv, 20).await;
+
+        let page = repo
+            .list_messages_page_of_types(
+                &conv.user_id,
+                &conv.id,
+                &MessagePageParams {
+                    limit: 3,
+                    direction: MessagePageDirection::Anchor {
+                        message_id: "m011".to_string(),
+                    },
+                },
+                &text_only(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page.items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m006", "m011", "m016"]
+        );
+    }
+
+    #[tokio::test]
+    async fn type_filter_does_not_leak_other_users_conversations() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        seed_mixed_history(&repo, &conv, 5).await;
+
+        let result = repo
+            .list_messages_page_of_types(
+                "someone-else",
+                &conv.id,
+                &MessagePageParams {
+                    limit: 10,
+                    direction: MessagePageDirection::InitialLatest,
+                },
+                &text_only(),
+            )
+            .await;
+        assert!(result.is_err(), "a foreign user must not read the conversation");
     }
 
     #[tokio::test]
