@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.110](https://github.com/gaogg521/dream-core/compare/v0.1.109...v0.1.110) (2026-12-07)
+
+
+### Bug Fixes
+
+* **agent:** 内置 Claude/Codex 健康检查需确认已登录 ([f3219f0](https://github.com/gaogg521/dream-core/commit/f3219f04954a26f74396028c37b31b8ada2390c7))
+* **ai-agent:** 修复 Claude 桥接 /v1 404、屏蔽 Codex 元数据警告，平台包缺失时重装 ([04b74a9](https://github.com/gaogg521/dream-core/commit/04b74a911df17a8e2f8e49177e019a36cab0f73f))
+
+
+### Performance Improvements
+
+* **conversation:** 消息分页接口支持按 type 过滤 ([460ccbc](https://github.com/gaogg521/dream-core/commit/460ccbc34a49d8dc368f56e56f529a552ea31d08))
+
+
+### Documentation
+
+* **guides:** 记录 2026-12-07 内置 ACP 适配器升级与桥接修复 ([ab5de52](https://github.com/gaogg521/dream-core/commit/ab5de5207aea0cffe9e0d9a8beae2fe3f30b1971))
+
 ## [0.1.109](https://github.com/gaogg521/dream-core/compare/v0.1.108...v0.1.109) (2026-12-04)
 
 
