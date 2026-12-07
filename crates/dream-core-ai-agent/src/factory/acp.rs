@@ -141,7 +141,13 @@ async fn resolve_claude_bridge_env(
         );
     }
 
-    let base_url = row.base_url.trim_end_matches('/').to_owned();
+    let base_url = claude_bridge_base_url(&row.base_url);
+    if base_url != row.base_url.trim().trim_end_matches('/') {
+        info!(
+            provider_id,
+            "claude-bridge: stripped trailing /v1 from provider base_url (Claude Code appends /v1/messages itself)"
+        );
+    }
     let mut env = HashMap::with_capacity(4 + CLAUDE_BRIDGE_MODEL_ALIAS_OVERRIDE_ENV_KEYS.len());
     env.insert(CLAUDE_BRIDGE_BASE_URL_ENV_KEY.to_owned(), base_url);
     env.insert(CLAUDE_BRIDGE_AUTH_TOKEN_ENV_KEY.to_owned(), api_key);
@@ -155,6 +161,22 @@ async fn resolve_claude_bridge_env(
     }
     info!(provider_id, model, "claude-bridge: provider env resolved");
     Some(env)
+}
+
+/// Normalize a provider row's `base_url` into the value Claude Code expects
+/// in `ANTHROPIC_BASE_URL`. Claude Code appends `/v1/messages` to that value,
+/// while provider rows are often saved OpenAI-style with the `/v1` suffix
+/// (e.g. `https://openrouter.ai/api/v1`), which produced
+/// `/v1/v1/messages` -> 404 -> "model may not exist". Our own Anthropic
+/// probe already builds `{base}/v1/models`, so the stored value is meant to
+/// be the root; strip one trailing `/v1` (and slashes) to match.
+fn claude_bridge_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let root = trimmed
+        .strip_suffix("/v1")
+        .or_else(|| trimmed.strip_suffix("/V1"))
+        .unwrap_or(trimmed);
+    root.trim_end_matches('/').to_owned()
 }
 
 /// Resolve the context-window size (in tokens) of the provider/model backing
@@ -1160,6 +1182,43 @@ mod tests {
         mem,
         path::{Path, PathBuf},
     };
+
+    #[test]
+    fn claude_bridge_base_url_strips_openai_style_v1_suffix() {
+        assert_eq!(
+            claude_bridge_base_url("https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api"
+        );
+        assert_eq!(
+            claude_bridge_base_url("https://openrouter.ai/api/v1/"),
+            "https://openrouter.ai/api"
+        );
+        assert_eq!(
+            claude_bridge_base_url(" https://api.anthropic.com/v1 "),
+            "https://api.anthropic.com"
+        );
+    }
+
+    #[test]
+    fn claude_bridge_base_url_keeps_anthropic_root_urls_unchanged() {
+        assert_eq!(
+            claude_bridge_base_url("https://openrouter.ai/api"),
+            "https://openrouter.ai/api"
+        );
+        assert_eq!(
+            claude_bridge_base_url("https://api.deepseek.com/anthropic/"),
+            "https://api.deepseek.com/anthropic"
+        );
+        // Only a whole trailing `/v1` segment is stripped, never a `v1` suffix of a segment.
+        assert_eq!(
+            claude_bridge_base_url("https://example.com/apiv1"),
+            "https://example.com/apiv1"
+        );
+        assert_eq!(
+            claude_bridge_base_url("https://example.com/v1/proxy"),
+            "https://example.com/v1/proxy"
+        );
+    }
 
     const TEST_USER_ID: &str = "user-1";
     const BRIDGE_POLICY_TEST_KEY: [u8; 32] = [0xB4; 32];

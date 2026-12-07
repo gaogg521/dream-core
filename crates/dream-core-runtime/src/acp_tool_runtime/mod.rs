@@ -593,25 +593,50 @@ async fn prepare_local_tool_source_to_root(
         "generate managed ACP local lockfile",
     )
     .await?;
+    let ci_args = [
+        "ci",
+        "--omit=dev",
+        "--ignore-scripts",
+        "--include=optional",
+        "--fund=false",
+        "--audit=false",
+        "--os",
+        spec.npm_os,
+        "--cpu",
+        spec.npm_cpu,
+    ];
     run_npm_prepare_step(
         node_runtime,
         &project_dir,
         &npm_cache_dir,
-        [
-            "ci",
-            "--omit=dev",
-            "--ignore-scripts",
-            "--include=optional",
-            "--fund=false",
-            "--audit=false",
-            "--os",
-            spec.npm_os,
-            "--cpu",
-            spec.npm_cpu,
-        ],
+        ci_args,
         "install managed ACP local artifact",
     )
     .await?;
+
+    // The platform binary ships as an optional dependency, and npm treats a
+    // failed optional install as non-fatal: `npm ci` can exit 0 with the
+    // platform package directory left empty (observed with the ~400 MB
+    // claude-agent-sdk-win32-x64 tarball). `npm ci` reinstalls from scratch
+    // and reuses the populated cache, so one retry recovers a transient
+    // download failure; a second miss is still reported as an error.
+    if let Err(first_miss) = validate_platform_binary(tool, &project_dir, spec) {
+        warn!(
+            tool = tool.slug(),
+            version = tool.version(),
+            platform = spec.manifest_key,
+            error = %first_miss,
+            "managed ACP platform binary missing after npm ci; retrying the install once"
+        );
+        run_npm_prepare_step(
+            node_runtime,
+            &project_dir,
+            &npm_cache_dir,
+            ci_args,
+            "reinstall managed ACP local artifact",
+        )
+        .await?;
+    }
 
     let manifest = build_local_artifact_manifest(tool, &project_dir)?;
     validate_bridge_entrypoint(&project_dir, &manifest)?;

@@ -3,7 +3,7 @@ use agent_client_protocol::schema::v1::{
     SessionNotification, SessionUpdate, ToolCallContent as SdkToolCallContent, ToolCallLocation as SdkToolCallLocation,
     ToolCallStatus as SdkToolCallStatus, ToolCallUpdate as SdkToolCallUpdate, ToolKind as SdkToolKind,
 };
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::permission::{
     AcpPermissionEventData, AcpPermissionOptionData, AcpPermissionOptionKind, AcpPermissionRequestData,
@@ -25,9 +25,17 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
     match &notif.update {
         SessionUpdate::AgentMessageChunk(chunk) => {
             if let ContentBlock::Text(text) = &chunk.content {
-                events.push(AgentStreamEvent::Text(TextEventData {
-                    content: text.text.clone(),
-                }));
+                if let Some(model) = codex_fallback_metadata_warning_model(&text.text) {
+                    info!(
+                        session_id = %session_id,
+                        model,
+                        "codex fallback model-metadata warning suppressed from the chat stream"
+                    );
+                } else {
+                    events.push(AgentStreamEvent::Text(TextEventData {
+                        content: text.text.clone(),
+                    }));
+                }
             }
         }
 
@@ -140,6 +148,31 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
     }
 
     events
+}
+
+/// Exact text of the warning `codex` emits when the configured model slug is
+/// not in its built-in model catalog (verified: openai/codex rust-v0.172.0
+/// `codex-rs/core/src/session/turn_context.rs` `maybe_emit_model_warnings_for_turn`).
+/// codex-acp forwards that `Warning` event to clients that do not declare
+/// session notices as a standalone agent message chunk
+/// `"Warning: {message}\n\n"` (verified: @agentclientprotocol/codex-acp 2.13.0
+/// `dist/index.js` `createWarningEvent`). Every bridged non-OpenAI model hits
+/// it on every turn, so it is noise in the transcript; the bridge already
+/// supplies `model_context_window` for the part that matters.
+const CODEX_FALLBACK_METADATA_WARNING_PREFIX: &str = "Warning: Model metadata for `";
+const CODEX_FALLBACK_METADATA_WARNING_SUFFIX: &str =
+    "` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.";
+
+/// Return the model slug when `text` is exactly codex's fallback-metadata
+/// warning chunk (optionally followed by whitespace), otherwise `None`.
+/// Anything else, including model output that merely quotes the warning,
+/// passes through untouched.
+fn codex_fallback_metadata_warning_model(text: &str) -> Option<&str> {
+    let slug = text
+        .trim_end()
+        .strip_prefix(CODEX_FALLBACK_METADATA_WARNING_PREFIX)?
+        .strip_suffix(CODEX_FALLBACK_METADATA_WARNING_SUFFIX)?;
+    (!slug.is_empty() && !slug.contains('`') && !slug.contains('\n')).then_some(slug)
 }
 
 pub(crate) fn permission_request_to_event_data(request: &RequestPermissionRequest) -> AcpPermissionEventData {
@@ -379,4 +412,51 @@ fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpT
             })
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::schema::v1::ContentChunk;
+
+    const CODEX_WARNING_CHUNK: &str = "Warning: Model metadata for `z-ai/glm-5.3-flash` not found. \
+         Defaulting to fallback metadata; this can degrade performance and cause issues.\n\n";
+
+    fn agent_text_chunk(text: &str) -> SessionNotification {
+        SessionNotification::new(
+            "sess-1",
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(text))),
+        )
+    }
+
+    #[test]
+    fn codex_fallback_metadata_warning_chunk_is_dropped() {
+        assert_eq!(
+            codex_fallback_metadata_warning_model(CODEX_WARNING_CHUNK),
+            Some("z-ai/glm-5.3-flash")
+        );
+        assert!(session_notification_to_events(&agent_text_chunk(CODEX_WARNING_CHUNK)).is_empty());
+    }
+
+    #[test]
+    fn text_quoting_the_warning_alongside_other_content_passes_through() {
+        let quoted = format!("The log said: {CODEX_WARNING_CHUNK}");
+        let events = session_notification_to_events(&agent_text_chunk(&quoted));
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentStreamEvent::Text(text) => assert_eq!(text.content, quoted),
+            other => panic!("expected a text event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_codex_warnings_pass_through() {
+        let other = "Warning: Model `gpt-5` is deprecated.\n\n";
+        assert_eq!(codex_fallback_metadata_warning_model(other), None);
+        assert_eq!(session_notification_to_events(&agent_text_chunk(other)).len(), 1);
+
+        let empty_slug = "Warning: Model metadata for `` not found. \
+             Defaulting to fallback metadata; this can degrade performance and cause issues.";
+        assert_eq!(codex_fallback_metadata_warning_model(empty_slug), None);
+    }
 }
