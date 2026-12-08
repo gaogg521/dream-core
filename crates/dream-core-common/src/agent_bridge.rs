@@ -90,6 +90,35 @@ pub fn ensure_codex_mcp_isolated_home(data_dir: &Path) -> (PathBuf, Result<(), s
     (path, created)
 }
 
+/// Directory name (under the app data dir) holding the Claude auto-memory
+/// that conversations with no project of their own share.
+///
+/// Claude Code stores auto-memory per working directory — by default
+/// `<CLAUDE_CONFIG_DIR>/projects/<sanitized-cwd>/memory/` (verified:
+/// `@anthropic-ai/claude-agent-sdk` `sdk.d.ts`, `autoMemoryDirectory`). A
+/// conversation the app provisioned a throwaway directory for therefore
+/// starts from nothing every time and leaves its memory behind in a path
+/// nothing will ever visit again. Pointing those conversations at one shared
+/// directory is the same call the DreamEngine agent already makes for its own
+/// memory (`shared_memory` in `manager/dream_engine/agent.rs`): what the agent
+/// learns about the person belongs to them, not to a folder that is discarded.
+pub const CLAUDE_SHARED_MEMORY_DIR_NAME: &str = "claude-shared-memory";
+
+/// Resolve the shared auto-memory directory under `data_dir`.
+pub fn claude_shared_memory_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(CLAUDE_SHARED_MEMORY_DIR_NAME)
+}
+
+/// Resolve the shared auto-memory directory and ensure it exists on disk.
+///
+/// Same shape as [`ensure_claude_bridge_home`]. Claude Code creates the
+/// directory itself on first write, so the `Err` arm is for logging only.
+pub fn ensure_claude_shared_memory_dir(data_dir: &Path) -> (PathBuf, Result<(), std::io::Error>) {
+    let path = claude_shared_memory_dir(data_dir);
+    let created = std::fs::create_dir_all(&path);
+    (path, created)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +148,33 @@ mod tests {
 
         // Idempotent: a second call on an existing directory still succeeds.
         let (path_again, created_again) = ensure_claude_bridge_home(&tmp);
+        assert!(created_again.is_ok());
+        assert_eq!(path, path_again);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_shared_memory_dir_is_distinct_from_the_bridge_homes() {
+        let data_dir = Path::new("/data");
+        let shared = claude_shared_memory_dir(data_dir);
+        assert!(shared.ends_with(CLAUDE_SHARED_MEMORY_DIR_NAME));
+        // Sharing a directory with the bridge's config home would put memory
+        // inside a directory Claude Code also reads settings from.
+        assert_ne!(shared, claude_bridge_home(data_dir));
+        assert_ne!(shared, codex_mcp_isolated_home(data_dir));
+    }
+
+    #[test]
+    fn ensure_claude_shared_memory_dir_creates_directory() {
+        let tmp = std::env::temp_dir().join(format!("dream-shared-memory-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let (path, created) = ensure_claude_shared_memory_dir(&tmp);
+        assert!(created.is_ok(), "expected directory creation to succeed");
+        assert!(path.is_dir(), "expected {} to exist", path.display());
+
+        let (path_again, created_again) = ensure_claude_shared_memory_dir(&tmp);
         assert!(created_again.is_ok());
         assert_eq!(path, path_again);
 

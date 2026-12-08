@@ -29,8 +29,9 @@ mod tool_schema;
 mod types;
 
 pub use agent_bridge::{
-    CLAUDE_BRIDGE_HOME_DIR_NAME, CLAUDE_CONFIG_DIR_ENV_KEY, CODEX_HOME_ENV_KEY, CODEX_MCP_ISOLATED_HOME_DIR_NAME,
-    claude_bridge_home, codex_mcp_isolated_home, ensure_claude_bridge_home, ensure_codex_mcp_isolated_home,
+    CLAUDE_BRIDGE_HOME_DIR_NAME, CLAUDE_CONFIG_DIR_ENV_KEY, CLAUDE_SHARED_MEMORY_DIR_NAME, CODEX_HOME_ENV_KEY,
+    CODEX_MCP_ISOLATED_HOME_DIR_NAME, claude_bridge_home, claude_shared_memory_dir, codex_mcp_isolated_home,
+    ensure_claude_bridge_home, ensure_claude_shared_memory_dir, ensure_codex_mcp_isolated_home,
 };
 pub use backend_capabilities::{CapabilityOrigin, McpTransportCapabilities, ResolvedBackendCapabilities};
 pub use case_convert::{camel_to_snake, normalize_keys_to_snake_case};

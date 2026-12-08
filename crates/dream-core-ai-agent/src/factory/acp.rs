@@ -79,6 +79,77 @@ const CLAUDE_BRIDGE_MODEL_ALIAS_OVERRIDE_ENV_KEYS: [&str; 4] = [
     "ANTHROPIC_SMALL_FAST_MODEL",
 ];
 
+/// File Claude Code reads per-directory settings from that is not checked in.
+///
+/// `claude-agent-acp` asks the SDK for `settingSources: ["user", "project",
+/// "local"]` (verified: its shipped `dist/v2/agent.js`), so this file is read
+/// for every session whose cwd is `workspace`. `autoMemoryDirectory` is
+/// documented as ignored from `settings.json` — the checked-in one — which is
+/// why the setting goes here and not there.
+const CLAUDE_LOCAL_SETTINGS_RELATIVE_PATH: [&str; 2] = [".claude", "settings.local.json"];
+
+/// Point a provisioned workspace's Claude auto-memory at the shared directory.
+///
+/// Claude Code derives auto-memory from the working directory
+/// (`<CLAUDE_CONFIG_DIR>/projects/<sanitized-cwd>/memory/`), so a conversation
+/// running in a directory the app provisioned for it starts from nothing and
+/// leaves its memory in a path nothing visits again — on this machine four
+/// such directories already sit under `~/.claude/projects/`. Writing
+/// `autoMemoryDirectory` into the workspace's own local settings keeps every
+/// such conversation on one memory while leaving each one its own cwd, so
+/// generated files stay separate.
+///
+/// Only for workspaces the app provisioned: a folder the person attached is
+/// theirs, its memory already lands where their own `claude` in that folder
+/// would put it, and writing settings into it would be editing their project.
+///
+/// Best-effort — a failure here costs memory continuity, not the session.
+fn apply_shared_auto_memory(workspace: &str, data_dir: &std::path::Path) {
+    if !dream_core_common::auto_workspace::has_auto_workspace_structure(workspace) {
+        return;
+    }
+    let (memory_dir, created) = dream_core_common::ensure_claude_shared_memory_dir(data_dir);
+    if let Err(error) = created {
+        warn!(
+            error = %error,
+            path = %memory_dir.display(),
+            "claude-memory: failed to create the shared auto-memory directory"
+        );
+        return;
+    }
+
+    let settings_path = CLAUDE_LOCAL_SETTINGS_RELATIVE_PATH
+        .iter()
+        .fold(std::path::PathBuf::from(workspace), |path, segment| path.join(segment));
+    if let Some(parent) = settings_path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        warn!(error = %error, path = %parent.display(), "claude-memory: failed to create local settings directory");
+        return;
+    }
+
+    // Keep whatever else is in the file: another part of the app, or the
+    // person, may have put settings here already.
+    let mut settings = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok())
+        .unwrap_or_default();
+    let memory_dir = memory_dir.to_string_lossy().into_owned();
+    if settings.get("autoMemoryDirectory").and_then(|value| value.as_str()) == Some(memory_dir.as_str()) {
+        return;
+    }
+    settings.insert("autoMemoryDirectory".to_owned(), serde_json::Value::String(memory_dir));
+
+    match serde_json::to_string_pretty(&settings) {
+        Ok(body) => {
+            if let Err(error) = std::fs::write(&settings_path, body) {
+                warn!(error = %error, path = %settings_path.display(), "claude-memory: failed to write local settings");
+            }
+        }
+        Err(error) => warn!(error = %error, "claude-memory: failed to serialize local settings"),
+    }
+}
+
 /// Resolve the Claude Code custom-provider bridge into the env vars Claude
 /// Code (and the real Anthropic SDK it embeds) reads directly —
 /// `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_MODEL`, plus
@@ -457,6 +528,9 @@ pub(super) async fn build(
         }),
         None => None,
     };
+    if meta.backend.as_deref() == Some("claude") {
+        apply_shared_auto_memory(&ctx.workspace, &deps.data_dir);
+    }
     let claude_bridge_env = resolve_claude_bridge_env(&deps, &ctx.user_id, &meta).await;
     let vision_policy = resolve_bridge_vision_policy(
         &deps,
@@ -1162,6 +1236,115 @@ mod tests {
     use super::*;
     use dream_core_api_types::AcpBuildExtra;
     use dream_core_api_types::TEAM_MCP_SERVER_NAME;
+
+    mod shared_auto_memory {
+        use super::super::apply_shared_auto_memory;
+
+        /// Build a workspace path the app would have provisioned, under `root`.
+        fn provisioned_workspace(root: &std::path::Path) -> std::path::PathBuf {
+            let path = root
+                .join("1one")
+                .join("conversations")
+                .join("2026-12-08")
+                .join("claude-temp-abc123");
+            std::fs::create_dir_all(&path).expect("workspace");
+            path
+        }
+
+        fn local_settings(workspace: &std::path::Path) -> Option<serde_json::Value> {
+            let raw = std::fs::read_to_string(workspace.join(".claude").join("settings.local.json")).ok()?;
+            serde_json::from_str(&raw).ok()
+        }
+
+        fn scratch(name: &str) -> std::path::PathBuf {
+            let path = std::env::temp_dir().join(format!("dream-shared-memory-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            path
+        }
+
+        #[test]
+        fn provisioned_workspace_is_pointed_at_the_shared_memory_directory() {
+            let root = scratch("provisioned");
+            let data_dir = root.join("data");
+            let workspace = provisioned_workspace(&root);
+
+            apply_shared_auto_memory(&workspace.to_string_lossy(), &data_dir);
+
+            let settings = local_settings(&workspace).expect("local settings written");
+            let configured = settings["autoMemoryDirectory"].as_str().expect("autoMemoryDirectory");
+            assert_eq!(
+                std::path::Path::new(configured),
+                dream_core_common::claude_shared_memory_dir(&data_dir),
+                "every provisioned workspace must land on the same memory directory"
+            );
+            assert!(
+                std::path::Path::new(configured).is_dir(),
+                "the memory directory must exist"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn two_provisioned_workspaces_share_one_memory_directory() {
+            let root = scratch("shared");
+            let data_dir = root.join("data");
+            let first = root.join("1one/conversations/2026-12-08/claude-temp-aaa");
+            let second = root.join("1one/conversations/2026-12-09/claude-temp-bbb");
+            for path in [&first, &second] {
+                std::fs::create_dir_all(path).expect("workspace");
+                apply_shared_auto_memory(&path.to_string_lossy(), &data_dir);
+            }
+
+            assert_eq!(
+                local_settings(&first).expect("first")["autoMemoryDirectory"],
+                local_settings(&second).expect("second")["autoMemoryDirectory"],
+                "the whole point is that these two conversations remember the same things"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_folder_the_person_attached_is_left_alone() {
+            let root = scratch("attached");
+            let data_dir = root.join("data");
+            // Shaped like a real project, not like a provisioned workspace.
+            let workspace = root.join("my-project");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+
+            apply_shared_auto_memory(&workspace.to_string_lossy(), &data_dir);
+
+            assert!(
+                !workspace.join(".claude").exists(),
+                "writing settings into someone's own project would be editing their repository"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn existing_local_settings_survive() {
+            let root = scratch("merge");
+            let data_dir = root.join("data");
+            let workspace = provisioned_workspace(&root);
+            let claude_dir = workspace.join(".claude");
+            std::fs::create_dir_all(&claude_dir).expect("claude dir");
+            std::fs::write(claude_dir.join("settings.local.json"), r#"{"autoMemoryEnabled": true}"#).expect("seed");
+
+            apply_shared_auto_memory(&workspace.to_string_lossy(), &data_dir);
+
+            let settings = local_settings(&workspace).expect("local settings");
+            assert_eq!(
+                settings["autoMemoryEnabled"],
+                serde_json::Value::Bool(true),
+                "unrelated keys must survive"
+            );
+            assert!(settings["autoMemoryDirectory"].is_string());
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
     use dream_core_common::encrypt_string;
     use dream_core_db::{
         CreateProviderParams, IAgentMetadataRepository, IProviderRepository, SqliteAgentMetadataRepository,
