@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.112](https://github.com/gaogg521/dream-core/compare/v0.1.111...v0.1.112) (2026-12-08)
+
+
+### Bug Fixes
+
+* **ai-agent:** 内置 Codex 打开记忆特性，个人渠道不承担后台抽取 ([dd49f2f](https://github.com/gaogg521/dream-core/commit/dd49f2f4ae2ab2abbe281506f6e9d72b7ad231f6))
+* **ai-agent:** 桥接会话的记忆抽取改用桥接模型，不再按渠道归属掐掉 ([ddd58da](https://github.com/gaogg521/dream-core/commit/ddd58daadb78851ca4c1dbfdc9848c4a8be0208e))
+* **db:** 按类型分页时 anchor 本身也要受过滤约束 ([155bfa3](https://github.com/gaogg521/dream-core/commit/155bfa32aa2af01ed0c840dd2c2d5c46c3a7d18f))
+
 ## [0.1.111](https://github.com/gaogg521/dream-core/compare/v0.1.110...v0.1.111) (2026-12-08)
 
 
