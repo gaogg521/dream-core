@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.111](https://github.com/gaogg521/dream-core/compare/v0.1.110...v0.1.111) (2026-12-08)
+
+
+### Features
+
+* **ai-agent:** 无项目的对话共用一份 Claude 记忆 ([357970a](https://github.com/gaogg521/dream-core/commit/357970a285d8e0ba64a9a45e0d9afc1842f3210d))
+
 ## [0.1.110](https://github.com/gaogg521/dream-core/compare/v0.1.109...v0.1.110) (2026-12-07)
 
 
