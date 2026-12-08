@@ -23,6 +23,42 @@ const CODEX_BRIDGE_TOKEN_ENV_KEY: &str = "ONEWORK_CODEX_BRIDGE_TOKEN";
 const CODEX_CONFIG_ENV_KEY: &str = "CODEX_CONFIG";
 const CODEX_MODEL_PROVIDER_ENV_KEY: &str = "MODEL_PROVIDER";
 
+/// Codex resolves both its login (`<CODEX_HOME>/auth.json`) and its entire
+/// memory store (`<CODEX_HOME>/memories/`: `MEMORY.md`, `memory_summary.md`,
+/// `raw_memories.md`, `rollout_summaries/`, plus `memories_1.sqlite`) from
+/// this one variable, defaulting to `~/.codex`. Agent launches here must
+/// therefore leave it unset so Codex lands on the operator's real `~/.codex`.
+///
+/// That absence is load-bearing, not an oversight. Unlike Claude Code — whose
+/// auto-memory is keyed by working directory, so a conversation in an
+/// app-provisioned throwaway workspace can never accumulate any (see
+/// `super::acp::apply_shared_auto_memory`) — Codex keeps one global memory
+/// store and records the working directory only as a `cwd:` field inside each
+/// entry. Verified on a real install (codex-cli 0.172.0): `memories` is a
+/// stable, default-on feature (`codex features list`), `threads.memory_mode`
+/// defaults to `'enabled'`, the managed `codex-acp` wrapper never overrides
+/// it, the whole `memory_summary.md` is injected verbatim between
+/// `MEMORY_SUMMARY BEGINS/ENDS` markers, and recall is a keyword search over
+/// all of `MEMORY.md` — no filtering by working directory anywhere. A rollout
+/// captured from a provisioned workspace
+/// (`.../conversations/<date>/codex-temp-<id>`) carried an 8.9 KB summary
+/// built from the operator's own terminal Codex sessions, and stage-1
+/// extraction wrote that conversation's memory back into the same shared
+/// store. So Codex already both accumulates across conversations and shares
+/// with a separately installed Codex, for free.
+///
+/// Isolating this variable the way the Claude bridge isolates
+/// `CLAUDE_CONFIG_DIR` would silently destroy both halves of that — and sign
+/// the operator out, since `auth.json` lives there too. Nothing would fail
+/// loudly, so this test is the guard.
+///
+/// `dream_core_common::CODEX_HOME_ENV_KEY` is deliberately scoped to
+/// `dream-core-mcp`'s short-lived `codex mcp add/list/remove` invocations,
+/// which must not mutate the real config; it has no business on an agent
+/// launch.
+#[cfg(test)]
+const CODEX_HOME_ENV_KEY_MUST_STAY_UNSET: &str = "CODEX_HOME";
+
 pub(super) struct AcpLaunchPolicyInput<'a> {
     pub metadata: &'a AgentMetadata,
     pub config: &'a AcpBuildExtra,
@@ -697,6 +733,87 @@ mod tests {
         let codex_config = codex_config_env_value(&command_spec);
         assert!(codex_config.get("model").is_none());
         assert!(codex_config.get("model_providers").is_none());
+    }
+
+    /// See `CODEX_HOME_ENV_KEY_MUST_STAY_UNSET` for why this must hold.
+    /// The bridge-enabled path is the one that injects the most env, so it is
+    /// the one most likely to grow an isolation tweak by analogy with Claude.
+    #[test]
+    fn codex_launches_never_pin_codex_home_so_memory_and_login_stay_shared() {
+        for bridge in [None, Some(bridge_config(true, Some("prov-1"), Some("kimi-k3")))] {
+            let mut command_spec = CommandSpec {
+                command: "node".into(),
+                args: vec!["codex-acp.js".into()],
+                env: vec![],
+                cwd: None,
+            };
+            let metadata = agent_metadata_with_backend(Some("codex"));
+
+            apply_acp_launch_policy(
+                &mut command_spec,
+                AcpLaunchPolicyInput {
+                    metadata: &metadata,
+                    config: &AcpBuildExtra::default(),
+                    session_snapshot: None,
+                    runtime_env: &[],
+                    codex_bridge_config: bridge.as_ref(),
+                    local_base_url: "http://127.0.0.1:49152",
+                    claude_bridge_env: None,
+                    codex_bridge_context_window: None,
+                },
+            );
+
+            assert!(
+                !command_spec
+                    .env
+                    .iter()
+                    .any(|var| var.name == CODEX_HOME_ENV_KEY_MUST_STAY_UNSET),
+                "{CODEX_HOME_ENV_KEY_MUST_STAY_UNSET} must stay unset on codex launches \
+                 (bridge enabled: {}); pinning it moves Codex off ~/.codex and silently \
+                 loses both its shared memory store and the operator's login",
+                bridge.is_some()
+            );
+        }
+    }
+
+    /// `CODEX_CONFIG` is merged into the session config Codex runs its
+    /// background memory jobs under, so anything set here also governs
+    /// `memories.extract_model` / `memories.consolidation_model` resolution.
+    /// Keep the bridge to the keys it needs: writing memory knobs here would
+    /// reach the operator's global memory pipeline, including the jobs queued
+    /// for their own terminal threads.
+    #[test]
+    fn codex_bridge_config_does_not_reach_into_the_memory_pipeline() {
+        let mut command_spec = CommandSpec {
+            command: "node".into(),
+            args: vec!["codex-acp.js".into()],
+            env: vec![],
+            cwd: None,
+        };
+        let metadata = agent_metadata_with_backend(Some("codex"));
+        let config = bridge_config(true, Some("prov-1"), Some("kimi-k3"));
+
+        apply_acp_launch_policy(
+            &mut command_spec,
+            AcpLaunchPolicyInput {
+                metadata: &metadata,
+                config: &AcpBuildExtra::default(),
+                session_snapshot: None,
+                runtime_env: &[],
+                codex_bridge_config: Some(&config),
+                local_base_url: "http://127.0.0.1:49152",
+                claude_bridge_env: None,
+                codex_bridge_context_window: None,
+            },
+        );
+
+        let codex_config = codex_config_env_value(&command_spec);
+        for key in codex_config.as_object().into_iter().flat_map(|map| map.keys()) {
+            assert!(
+                !key.starts_with("memories") && !key.starts_with("memory"),
+                "codex bridge config must not carry memory-pipeline keys, found {key}"
+            );
+        }
     }
 
     #[test]
