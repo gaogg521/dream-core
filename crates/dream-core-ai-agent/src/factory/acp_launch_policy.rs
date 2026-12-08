@@ -59,6 +59,67 @@ const CODEX_MODEL_PROVIDER_ENV_KEY: &str = "MODEL_PROVIDER";
 #[cfg(test)]
 const CODEX_HOME_ENV_KEY_MUST_STAY_UNSET: &str = "CODEX_HOME";
 
+/// Codex's memory system is a *stable but opt-in* feature: with no
+/// `config.toml` at all, `codex features list` reports `memories … stable
+/// false`, and the same binary reports `true` only once `[features] memories
+/// = true` is on file (verified by running the bundled codex-cli 0.172.0
+/// twice with nothing but `CODEX_HOME` differing, and again with `-c
+/// features.memories=true` / `--enable memories` against the empty home).
+///
+/// So someone who never installed Codex themselves and only ever uses the
+/// copy this app bundles gets **no memory at all** — not a degraded one.
+/// Nothing surfaces that; the feature is simply absent. Turning it on is the
+/// whole point of setting this, and it is what an operator who has installed
+/// Codex and enabled memories already has.
+///
+/// `features` is a first-class key in the `CODEX_CONFIG` JSON the managed
+/// wrapper reads: `codex-acp` 2.13.0 passes it through
+/// `expandConfigTables(this.config, "mcp_servers", "features")` into the
+/// session config it hands the real `app-server`, so the nested form used
+/// here survives both branches of that call.
+const CODEX_FEATURES_KEY: &str = "features";
+const CODEX_MEMORIES_FEATURE_KEY: &str = "memories";
+
+/// Codex's `[memories]` table (`MemoriesToml`, 15 fields, read off the
+/// binary's own string table). `generate_memories` governs the *background*
+/// half of the memory system — the `memory_stage1` extraction and
+/// `memory_consolidate_global` consolidation jobs, which call a model on
+/// their own schedule, under whatever provider the session was configured
+/// with.
+///
+/// That is the half worth gating. When the bridge points Codex at a company
+/// model channel the company is paying for every call by design, memory jobs
+/// included, and the traffic is as auditable as the rest. When it points at a
+/// channel the person set up themselves, those jobs would quietly spend their
+/// own quota on work they never asked for — and can fail outright: this
+/// machine's `memories_1.sqlite` still holds three `memory_stage1` jobs that
+/// died with `model "…" not found` against a `127.0.0.1:<port>/v1/responses`
+/// bridge endpoint.
+///
+/// Reading memory stays on either way. That cost lands inside the turn the
+/// person actually started, not in a background job, and it is where the
+/// whole benefit is.
+const CODEX_MEMORIES_KEY: &str = "memories";
+const CODEX_MEMORIES_GENERATE_KEY: &str = "generate_memories";
+
+/// What the launch policy needs to know about the provider behind an enabled
+/// Codex bridge. Every field defaults to "nothing known", which is also what
+/// an off/unconfigured bridge and every failed provider lookup resolve to —
+/// so a missing row can never silently promote a personal channel to a
+/// company one.
+#[derive(Default, Clone, Copy)]
+pub(super) struct CodexBridgeProviderFacts {
+    /// Context-window size (tokens) on file for the bridged provider. Fills
+    /// `CODEX_CONFIG`'s `model_context_window` so Codex doesn't fall back to
+    /// conservative defaults for a model its own catalog has never heard of.
+    pub context_window: Option<i64>,
+    /// Whether this provider was materialized from a company model channel
+    /// (`providers.managed_by == "enterprise"`) rather than configured by the
+    /// person themselves. Decides who pays for Codex's background memory
+    /// jobs — see `CODEX_MEMORIES_GENERATE_KEY`.
+    pub is_enterprise_managed: bool,
+}
+
 pub(super) struct AcpLaunchPolicyInput<'a> {
     pub metadata: &'a AgentMetadata,
     pub config: &'a AcpBuildExtra,
@@ -84,7 +145,7 @@ pub(super) struct AcpLaunchPolicyInput<'a> {
     /// have to fall back to conservative defaults for an unlisted custom
     /// model. `None` when the bridge is off/unconfigured or the provider
     /// has no context length on file.
-    pub codex_bridge_context_window: Option<i64>,
+    pub codex_bridge_provider: CodexBridgeProviderFacts,
 }
 
 pub(super) fn apply_acp_launch_policy(command_spec: &mut CommandSpec, input: AcpLaunchPolicyInput<'_>) {
@@ -105,7 +166,7 @@ pub(super) fn apply_acp_launch_policy(command_spec: &mut CommandSpec, input: Acp
         input.metadata,
         input.codex_bridge_config,
         input.local_base_url,
-        input.codex_bridge_context_window,
+        input.codex_bridge_provider,
     );
     finalize_codex_config_env(command_spec, input.metadata, codex_config, codex_model_provider);
 }
@@ -174,7 +235,7 @@ fn append_codex_bridge_config(
     metadata: &AgentMetadata,
     codex_bridge_config: Option<&CodexBridgeConfig>,
     local_base_url: &str,
-    context_window: Option<i64>,
+    provider: CodexBridgeProviderFacts,
 ) {
     if metadata.backend.as_deref() != Some("codex") {
         return;
@@ -188,7 +249,7 @@ fn append_codex_bridge_config(
     };
 
     codex_config.insert("model".to_owned(), json!(model));
-    if let Some(context_window) = context_window {
+    if let Some(context_window) = provider.context_window {
         codex_config.insert("model_context_window".to_owned(), json!(context_window));
     }
     codex_config.insert(
@@ -204,6 +265,21 @@ fn append_codex_bridge_config(
         }),
     );
     *model_provider = Some(CODEX_BRIDGE_PROVIDER_ID.to_owned());
+
+    // See CODEX_MEMORIES_GENERATE_KEY. A company channel pays for its own
+    // traffic; a channel the person set up themselves should not be funding
+    // Codex's background extraction and consolidation jobs.
+    if !provider.is_enterprise_managed {
+        codex_config.insert(
+            CODEX_MEMORIES_KEY.to_owned(),
+            json!({CODEX_MEMORIES_GENERATE_KEY: false}),
+        );
+        tracing::info!(
+            provider_id,
+            "codex-bridge: memory generation left off — the bridged channel is the person's own, \
+             not a company one, so background memory jobs would spend their quota"
+        );
+    }
 
     command_spec.env.push(dream_core_common::EnvVar {
         name: CODEX_BRIDGE_TOKEN_ENV_KEY.to_owned(),
@@ -242,6 +318,10 @@ fn apply_codex_runtime_config(
         "shell_environment_policy".to_owned(),
         json!({"inherit": "all", "include_only": []}),
     );
+    // See CODEX_FEATURES_KEY: off by default, so without this the bundled
+    // Codex has no memory across conversations for anyone who has not
+    // hand-enabled it in their own ~/.codex/config.toml.
+    codex_config.insert(CODEX_FEATURES_KEY.to_owned(), json!({CODEX_MEMORIES_FEATURE_KEY: true}));
 
     let sandbox_mode = codex_sandbox_mode_for_requested_mode(initial_mode);
     codex_config.insert("sandbox_mode".to_owned(), json!(sandbox_mode));
@@ -370,7 +450,7 @@ mod tests {
                 codex_bridge_config: None,
                 local_base_url: "http://127.0.0.1:0",
                 claude_bridge_env: None,
-                codex_bridge_context_window: None,
+                codex_bridge_provider: CodexBridgeProviderFacts::default(),
             },
         );
 
@@ -414,7 +494,7 @@ mod tests {
                 codex_bridge_config: None,
                 local_base_url: "http://127.0.0.1:0",
                 claude_bridge_env: None,
-                codex_bridge_context_window: None,
+                codex_bridge_provider: CodexBridgeProviderFacts::default(),
             },
         );
 
@@ -447,7 +527,7 @@ mod tests {
                 codex_bridge_config: None,
                 local_base_url: "http://127.0.0.1:0",
                 claude_bridge_env: None,
-                codex_bridge_context_window: None,
+                codex_bridge_provider: CodexBridgeProviderFacts::default(),
             },
         );
 
@@ -477,7 +557,7 @@ mod tests {
                 codex_bridge_config: None,
                 local_base_url: "http://127.0.0.1:0",
                 claude_bridge_env: None,
-                codex_bridge_context_window: None,
+                codex_bridge_provider: CodexBridgeProviderFacts::default(),
             },
         );
 
@@ -533,7 +613,7 @@ mod tests {
             &metadata,
             Some(&config),
             "http://127.0.0.1:49152",
-            None,
+            CodexBridgeProviderFacts::default(),
         );
 
         assert_eq!(model_provider.as_deref(), Some("onework_bridge"));
@@ -582,7 +662,10 @@ mod tests {
             &metadata,
             Some(&config),
             "http://127.0.0.1:49152",
-            Some(128_000),
+            CodexBridgeProviderFacts {
+                context_window: Some(128_000),
+                is_enterprise_managed: false,
+            },
         );
 
         assert_eq!(codex_config["model_context_window"], json!(128_000));
@@ -608,7 +691,7 @@ mod tests {
             &metadata,
             Some(&config),
             "http://127.0.0.1:49152",
-            None,
+            CodexBridgeProviderFacts::default(),
         );
 
         assert!(codex_config.is_empty());
@@ -635,7 +718,7 @@ mod tests {
             &metadata,
             None,
             "http://127.0.0.1:49152",
-            None,
+            CodexBridgeProviderFacts::default(),
         );
 
         assert!(codex_config.is_empty());
@@ -662,7 +745,7 @@ mod tests {
             &metadata,
             Some(&config),
             "http://127.0.0.1:49152",
-            None,
+            CodexBridgeProviderFacts::default(),
         );
 
         assert!(codex_config.is_empty());
@@ -691,7 +774,7 @@ mod tests {
                 codex_bridge_config: Some(&config),
                 local_base_url: "http://127.0.0.1:49152",
                 claude_bridge_env: None,
-                codex_bridge_context_window: None,
+                codex_bridge_provider: CodexBridgeProviderFacts::default(),
             },
         );
 
@@ -725,7 +808,7 @@ mod tests {
                 codex_bridge_config: None,
                 local_base_url: "http://127.0.0.1:49152",
                 claude_bridge_env: None,
-                codex_bridge_context_window: None,
+                codex_bridge_provider: CodexBridgeProviderFacts::default(),
             },
         );
 
@@ -759,7 +842,7 @@ mod tests {
                     codex_bridge_config: bridge.as_ref(),
                     local_base_url: "http://127.0.0.1:49152",
                     claude_bridge_env: None,
-                    codex_bridge_context_window: None,
+                    codex_bridge_provider: CodexBridgeProviderFacts::default(),
                 },
             );
 
@@ -776,14 +859,9 @@ mod tests {
         }
     }
 
-    /// `CODEX_CONFIG` is merged into the session config Codex runs its
-    /// background memory jobs under, so anything set here also governs
-    /// `memories.extract_model` / `memories.consolidation_model` resolution.
-    /// Keep the bridge to the keys it needs: writing memory knobs here would
-    /// reach the operator's global memory pipeline, including the jobs queued
-    /// for their own terminal threads.
-    #[test]
-    fn codex_bridge_config_does_not_reach_into_the_memory_pipeline() {
+    /// Run the full launch policy for a codex agent and hand back the
+    /// resulting `CODEX_CONFIG` JSON.
+    fn codex_config_for(bridge: Option<&CodexBridgeConfig>, provider_is_enterprise_managed: bool) -> Value {
         let mut command_spec = CommandSpec {
             command: "node".into(),
             args: vec!["codex-acp.js".into()],
@@ -791,7 +869,6 @@ mod tests {
             cwd: None,
         };
         let metadata = agent_metadata_with_backend(Some("codex"));
-        let config = bridge_config(true, Some("prov-1"), Some("kimi-k3"));
 
         apply_acp_launch_policy(
             &mut command_spec,
@@ -800,20 +877,83 @@ mod tests {
                 config: &AcpBuildExtra::default(),
                 session_snapshot: None,
                 runtime_env: &[],
-                codex_bridge_config: Some(&config),
+                codex_bridge_config: bridge,
                 local_base_url: "http://127.0.0.1:49152",
                 claude_bridge_env: None,
-                codex_bridge_context_window: None,
+                codex_bridge_provider: CodexBridgeProviderFacts {
+                    context_window: None,
+                    is_enterprise_managed: provider_is_enterprise_managed,
+                },
             },
         );
 
-        let codex_config = codex_config_env_value(&command_spec);
-        for key in codex_config.as_object().into_iter().flat_map(|map| map.keys()) {
-            assert!(
-                !key.starts_with("memories") && !key.starts_with("memory"),
-                "codex bridge config must not carry memory-pipeline keys, found {key}"
+        codex_config_env_value(&command_spec)
+    }
+
+    /// See `CODEX_FEATURES_KEY`: without this the bundled Codex has no
+    /// memory at all for anyone who has not hand-written `[features]
+    /// memories = true` into their own `~/.codex/config.toml`.
+    #[test]
+    fn codex_launches_turn_the_opt_in_memory_feature_on() {
+        for bridge in [None, Some(bridge_config(true, Some("prov-1"), Some("kimi-k3")))] {
+            let codex_config = codex_config_for(bridge.as_ref(), false);
+            assert_eq!(
+                codex_config[CODEX_FEATURES_KEY][CODEX_MEMORIES_FEATURE_KEY],
+                json!(true),
+                "codex memories must be switched on explicitly (bridge enabled: {}) — it is \
+                 off by default, so a person who never installed Codex themselves would \
+                 otherwise accumulate nothing",
+                bridge.is_some()
             );
         }
+    }
+
+    /// See `CODEX_MEMORIES_GENERATE_KEY`. The background extraction and
+    /// consolidation jobs run against whatever provider the session was
+    /// configured with, so a personal channel must not be left funding them.
+    #[test]
+    fn a_personal_bridged_channel_does_not_fund_background_memory_jobs() {
+        let config = bridge_config(true, Some("prov-1"), Some("kimi-k3"));
+        let codex_config = codex_config_for(Some(&config), false);
+
+        assert_eq!(
+            codex_config[CODEX_MEMORIES_KEY][CODEX_MEMORIES_GENERATE_KEY],
+            json!(false),
+            "a bridge pointed at the person's own channel must leave memory generation off"
+        );
+        assert_eq!(
+            codex_config[CODEX_FEATURES_KEY][CODEX_MEMORIES_FEATURE_KEY],
+            json!(true),
+            "reading memory stays on — that cost is inside the turn the person started"
+        );
+    }
+
+    /// The mirror image: a company channel pays for its own traffic by
+    /// design, memory jobs included, so nothing is suppressed there.
+    #[test]
+    fn a_company_bridged_channel_keeps_background_memory_jobs() {
+        let config = bridge_config(true, Some("prov-1"), Some("kimi-k3"));
+        let codex_config = codex_config_for(Some(&config), true);
+
+        assert!(
+            codex_config.get(CODEX_MEMORIES_KEY).is_none(),
+            "an enterprise-managed channel must not have memory generation suppressed, got {:?}",
+            codex_config.get(CODEX_MEMORIES_KEY)
+        );
+    }
+
+    /// With no bridge there is no channel of ours in the path at all: Codex
+    /// uses its own login, so suppressing its memory jobs would only take
+    /// away a feature the person is already paying OpenAI for.
+    #[test]
+    fn an_unbridged_codex_keeps_background_memory_jobs() {
+        let codex_config = codex_config_for(None, false);
+
+        assert!(
+            codex_config.get(CODEX_MEMORIES_KEY).is_none(),
+            "an unbridged Codex must not have memory generation suppressed, got {:?}",
+            codex_config.get(CODEX_MEMORIES_KEY)
+        );
     }
 
     #[test]

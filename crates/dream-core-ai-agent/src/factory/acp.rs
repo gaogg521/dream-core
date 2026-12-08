@@ -6,7 +6,7 @@ use crate::capability::vision_delegate::{AcpVisionPolicy, resolve_vision_delegat
 use crate::error::AgentError;
 use crate::factory::AgentFactoryDeps;
 use crate::factory::acp_assembler::{AcpSessionParams, WorkspaceInfo, assemble_acp_params};
-use crate::factory::acp_launch_policy::{AcpLaunchPolicyInput, apply_acp_launch_policy};
+use crate::factory::acp_launch_policy::{AcpLaunchPolicyInput, CodexBridgeProviderFacts, apply_acp_launch_policy};
 use crate::factory::context::FactoryContext;
 use crate::factory::dream_engine::{
     map_dream_engine_provider, resolve_dream_engine_url_and_compat_with_mode, resolve_model_compat_overrides,
@@ -262,25 +262,36 @@ fn claude_bridge_base_url(raw: &str) -> String {
 /// doc). Returns `None` (and Codex keeps using its fallback default) when
 /// the bridge is disabled, unconfigured, or the saved provider has no
 /// context length on file — this is a value-add, not a required field.
-async fn resolve_codex_bridge_context_window(
+async fn resolve_codex_bridge_provider_facts(
     deps: &AgentFactoryDeps,
     user_id: &str,
     codex_bridge_config: Option<&dream_core_db::CodexBridgeConfig>,
-) -> Option<i64> {
-    let config = codex_bridge_config?;
+) -> CodexBridgeProviderFacts {
+    let Some(config) = codex_bridge_config else {
+        return CodexBridgeProviderFacts::default();
+    };
     if !config.enabled {
-        return None;
+        return CodexBridgeProviderFacts::default();
     }
-    let provider_id = config.provider_id.as_deref()?;
+    let Some(provider_id) = config.provider_id.as_deref() else {
+        return CodexBridgeProviderFacts::default();
+    };
     match deps.provider_repo.find_by_id(user_id, provider_id).await {
-        Ok(Some(row)) => row.context_limit,
-        Ok(None) => None,
+        Ok(Some(row)) => CodexBridgeProviderFacts {
+            context_window: row.context_limit,
+            is_enterprise_managed: row.managed_by.as_deref() == Some(ENTERPRISE_MANAGED_PROVIDER),
+        },
+        Ok(None) => CodexBridgeProviderFacts::default(),
         Err(error) => {
-            warn!(error = %error, provider_id, "codex-bridge: provider lookup failed while resolving context window");
-            None
+            warn!(error = %error, provider_id, "codex-bridge: provider lookup failed while resolving provider facts");
+            CodexBridgeProviderFacts::default()
         }
     }
 }
+
+/// `providers.managed_by` value marking a row materialized from a company
+/// model channel rather than configured by the person themselves.
+const ENTERPRISE_MANAGED_PROVIDER: &str = "enterprise";
 
 /// Resolve the image policy for the model actually configured behind a
 /// Claude/Codex bridge. This is deliberately done while the session is built:
@@ -541,8 +552,8 @@ pub(super) async fn build(
         claude_bridge_env.is_some(),
     )
     .await;
-    let codex_bridge_context_window =
-        resolve_codex_bridge_context_window(&deps, &ctx.user_id, codex_bridge_config.as_ref()).await;
+    let codex_bridge_provider =
+        resolve_codex_bridge_provider_facts(&deps, &ctx.user_id, codex_bridge_config.as_ref()).await;
     apply_acp_launch_policy(
         &mut command_spec,
         AcpLaunchPolicyInput {
@@ -553,7 +564,7 @@ pub(super) async fn build(
             codex_bridge_config: codex_bridge_config.as_ref(),
             local_base_url: &deps.local_base_url,
             claude_bridge_env: claude_bridge_env.as_ref(),
-            codex_bridge_context_window,
+            codex_bridge_provider,
         },
     );
     let session_snapshot = build_context.session_snapshot;
