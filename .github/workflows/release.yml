@@ -64,7 +64,7 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.target }}${{ matrix.compat_glibc && format(' (glibc {0})', matrix.compat_glibc) || '' }}
     runs-on: ${{ matrix.os }}
     needs: prepare-release
     strategy:
@@ -76,11 +76,15 @@ jobs:
           # CentOS Stream 9. We cannot use `cross` here because the default
           # cross docker image ships a gcc that aws-lc-sys's memcmp safety
           # check rejects. Pinning the runner is simpler and covers the
-          # target audience — Debian 11 (GLIBC 2.31) is entering ELTS so we
-          # deliberately drop it.
+          # default desktop release audience. The compatibility build below
+          # is a separate asset for older remote hosts.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary_name: dreamcore
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary_name: dreamcore
+            compat_glibc: "2.28"
           # Linux aarch64: keep `cross` (its image happens to not trip the
           # aws-lc-sys check and also yields an older GLIBC baseline).
           - os: ubuntu-latest
@@ -125,7 +129,7 @@ jobs:
           # must fall into a different cache bucket — otherwise the cached
           # .so is loaded against an incompatible GLIBC and cargo panics
           # with "can't find crate" / "GLIBC_* not found" errors.
-          shared-key: release-${{ matrix.target }}-${{ matrix.os }}${{ matrix.target == 'x86_64-unknown-linux-gnu' && format('-glibc-{0}', env.LINUX_X64_GLIBC_MAX) || '' }}${{ matrix.use_cross == true && format('-cross-{0}-glibc-{1}', env.CROSS_GIT_REV, env.LINUX_ARM64_GLIBC_MAX) || '' }}
+          shared-key: release-${{ matrix.target }}-${{ matrix.os }}${{ matrix.target == 'x86_64-unknown-linux-gnu' && format('-glibc-{0}', env.LINUX_X64_GLIBC_MAX) || '' }}${{ matrix.compat_glibc && format('-compat-{0}', matrix.compat_glibc) || '' }}${{ matrix.use_cross == true && format('-cross-{0}-glibc-{1}', env.CROSS_GIT_REV, env.LINUX_ARM64_GLIBC_MAX) || '' }}
 
       - name: Verify pinned Linux ARM64 cross image is available
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -135,6 +139,14 @@ jobs:
         if: matrix.use_cross == true
         run: cargo install cross --git https://github.com/cross-rs/cross --rev "${CROSS_GIT_REV}" --locked
 
+      - name: Set up the compatibility linker
+        if: matrix.compat_glibc
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dreamcore-zig"
+          "$RUNNER_TEMP/dreamcore-zig/bin/pip" install cargo-zigbuild==0.24.1 ziglang==0.15.2
+          echo "$RUNNER_TEMP/dreamcore-zig/bin" >> "$GITHUB_PATH"
+
       - name: Build release binary
         shell: bash
         env:
@@ -143,7 +155,9 @@ jobs:
           if [[ -n "${RUSTFLAGS:-}" ]]; then
             echo "Using RUSTFLAGS=${RUSTFLAGS}"
           fi
-          if [[ "${{ matrix.use_cross }}" == "true" ]]; then
+          if [[ -n "${{ matrix.compat_glibc }}" ]]; then
+            cargo zigbuild --locked --release --target "${{ matrix.target }}.${{ matrix.compat_glibc }}" -p dream-core-app
+          elif [[ "${{ matrix.use_cross }}" == "true" ]]; then
             cross build --release --target ${{ matrix.target }} -p dream-core-app
           else
             cargo build --release --target ${{ matrix.target }} -p dream-core-app
@@ -157,7 +171,10 @@ jobs:
       - name: Verify Linux x64 GLIBC baseline
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
-        run: scripts/check-glibc-baseline.sh "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" "${LINUX_X64_GLIBC_MAX}"
+        run: |
+          ceiling="${LINUX_X64_GLIBC_MAX}"
+          if [[ -n "${{ matrix.compat_glibc }}" ]]; then ceiling="GLIBC_${{ matrix.compat_glibc }}"; fi
+          scripts/check-glibc-baseline.sh "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" "$ceiling"
 
       - name: Package binary (Unix)
         if: runner.os != 'Windows'
@@ -166,10 +183,15 @@ jobs:
           VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
           mkdir -p dist
-          ARCHIVE="dreamcore-v${VERSION}-${{ matrix.target }}.tar.gz"
+          suffix="${{ matrix.compat_glibc && format('-glibc-{0}', matrix.compat_glibc) || '' }}"
+          ARCHIVE="dreamcore-v${VERSION}-${{ matrix.target }}${suffix}.tar.gz"
           # The ONNX Runtime shared library is loaded at run time, not linked, so
           # it ships beside the binary (none exists for x86_64-apple-darwin).
           scripts/fetch-onnxruntime.sh "${{ matrix.target }}" "target/${{ matrix.target }}/release"
+          if [[ -n "${suffix}" ]]; then
+            scripts/check-glibc-baseline.sh "target/${{ matrix.target }}/release/libonnxruntime.so" "GLIBC_${{ matrix.compat_glibc }}"
+            "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" --version
+          fi
           FILES="${{ matrix.binary_name }}"
           for lib in libonnxruntime.so libonnxruntime.dylib; do
             if [[ -f "target/${{ matrix.target }}/release/${lib}" ]]; then FILES="${FILES} ${lib}"; fi
@@ -201,7 +223,7 @@ jobs:
       - name: Upload release artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.target }}${{ matrix.compat_glibc && format('-glibc-{0}', matrix.compat_glibc) || '' }}
           path: dist/${{ env.ARCHIVE }}
           if-no-files-found: error
 
@@ -222,7 +244,18 @@ jobs:
         shell: bash
         run: |
           cd artifacts
-          sha256sum dreamcore-* > dreamcore-checksums.txt
+          standard=()
+          compat=()
+          for archive in dreamcore-*; do
+            case "$archive" in
+              *-glibc-*.tar.gz) compat+=("$archive") ;;
+              *) standard+=("$archive") ;;
+            esac
+          done
+          sha256sum "${standard[@]}" > dreamcore-checksums.txt
+          if (( ${#compat[@]} )); then
+            sha256sum "${compat[@]}" > dreamcore-compatibility-checksums.txt
+          fi
 
       - name: Upload release assets
         shell: bash
