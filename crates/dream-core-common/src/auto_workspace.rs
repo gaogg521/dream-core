@@ -93,6 +93,30 @@ mod tests {
         ));
     }
 
+    /// The shapes that are actually on disk, copied out of a real install's
+    /// `conversations.extra.workspace` values. The split-date form
+    /// (`users/<dir>/<Y>/<M>/<D>/<leaf>`) is the majority of them, and an
+    /// extended-length `\\?\` prefix shows up whenever the path came through
+    /// a packaged host — both have to be recognised or those conversations
+    /// silently fall back to a per-cwd memory nothing visits again.
+    #[test]
+    fn the_shapes_a_real_install_has_on_disk_are_recognised() {
+        let sep = char::from(92).to_string();
+        let real = [
+            "C:/Users/me/AppData/Roaming/One Work/1one/conversations/users/system_default_user/2026/08/25/claude-temp-0712a7ee",
+            "C:/Users/me/AppData/Roaming/One Work/1one/conversations/2026-12-08/codex-temp-dd6b7c8e",
+            "C:/Users/me/AppData/Roaming/dream-ui-Dev-2/1one/conversations/2026-10-22/dream-temp-01d1aaaa",
+        ];
+        for path in real {
+            let windows = path.replace('/', &sep);
+            assert!(has_auto_workspace_structure(path), "forward slashes: {path}");
+            assert!(has_auto_workspace_structure(&windows), "backslashes: {windows}");
+            // A packaged host hands us the extended-length form of the same path.
+            let extended = format!("{sep}{sep}?{sep}{windows}");
+            assert!(has_auto_workspace_structure(&extended), "extended length: {extended}");
+        }
+    }
+
     #[test]
     fn a_project_the_person_chose_is_not_mistaken_for_one() {
         assert!(!has_auto_workspace_structure("/home/me/work/website"));
