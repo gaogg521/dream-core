@@ -76,11 +76,23 @@ const CODEX_HOME_ENV_KEY_MUST_STAY_UNSET: &str = "CODEX_HOME";
 /// whole point of setting this, and it is what an operator who has installed
 /// Codex and enabled memories already has.
 ///
-/// `features` is a first-class key in the `CODEX_CONFIG` JSON the managed
-/// wrapper reads: `codex-acp` 2.13.0 passes it through
-/// `expandConfigTables(this.config, "mcp_servers", "features")` into the
-/// session config it hands the real `app-server`, so the nested form used
-/// here survives both branches of that call.
+/// The nested form used here is the one that survives: `codex-acp` 2.13.0
+/// spreads the whole `CODEX_CONFIG` object into the `config` it hands
+/// `thread/start`, and the app-server deserializes that object into its real
+/// `Config`. Verified against the bundled binary by sending deliberately
+/// ill-typed values and reading the reply: `{features:{memories:"x"}}` is
+/// refused with ``invalid type: string "x", expected a boolean in `features` ``
+/// and `{memories:{max_unused_days:"x"}}` with ``in `memories.max_unused_days` ``,
+/// while an unknown table is accepted and ignored. A `config.toml` of the
+/// operator's own is parsed first and separately (its errors cite
+/// `config.toml:<line>:<col>`), so this overlays individual keys instead of
+/// replacing their tables.
+///
+/// Do not switch to the flat dotted form (`"features.memories"`):
+/// `expandConfigTables(this.config, "mcp_servers", "features")` is what turns
+/// those into tables, and codex-acp only calls it when the session has MCP
+/// servers — a dotted key would reach the app-server unexpanded whenever it
+/// does not.
 const CODEX_FEATURES_KEY: &str = "features";
 const CODEX_MEMORIES_FEATURE_KEY: &str = "memories";
 

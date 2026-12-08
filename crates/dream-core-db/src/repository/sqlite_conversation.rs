@@ -340,20 +340,32 @@ impl SqliteConversationRepository {
                 rows
             }
             MessagePageDirection::Anchor { message_id } => {
-                let anchor = sqlx::query_as::<_, MessageRow>(
+                // The anchor is part of the page it centres, so it has to obey
+                // the same filter as the two windows around it. Looking it up
+                // unfiltered returned one row of a type the caller excluded,
+                // and `has_more_*` was then computed around a row that is not
+                // in the sequence being paged. An anchor outside the filter has
+                // no position in that sequence at all, so it is not found.
+                let type_clause = type_filter_sql(types);
+                let sql = format!(
                     "SELECT m.* FROM messages m \
                      INNER JOIN conversations c ON c.id = m.conversation_id \
                      WHERE c.user_id = ? \
                        AND m.conversation_id = ? \
                        AND m.id = ? \
-                       AND m.type NOT IN ('cron_trigger', 'skill_suggest')",
-                )
-                .bind(user_id)
-                .bind(conv_id)
-                .bind(message_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or_else(|| DbError::NotFound(format!("Message '{message_id}' not found")))?;
+                       AND m.type NOT IN ('cron_trigger', 'skill_suggest'){type_clause}"
+                );
+                let mut anchor_query = sqlx::query_as::<_, MessageRow>(sqlx::AssertSqlSafe(sql))
+                    .bind(user_id)
+                    .bind(conv_id)
+                    .bind(message_id);
+                for message_type in types {
+                    anchor_query = anchor_query.bind(message_type.as_str());
+                }
+                let anchor = anchor_query
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .ok_or_else(|| DbError::NotFound(format!("Message '{message_id}' not found")))?;
 
                 let side_limit = limit;
                 let anchor_cursor = MessagePageCursor::from(&anchor);
@@ -2353,6 +2365,56 @@ mod tests {
             page.items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             vec!["m006", "m011", "m016"]
         );
+    }
+
+    /// The anchor used to be looked up without the filter and then pushed into
+    /// the page unconditionally, so asking for `text` around a `thinking`
+    /// message returned that `thinking` row — and `has_more_*` was measured
+    /// around a row with no position in the filtered sequence.
+    #[tokio::test]
+    async fn an_anchor_outside_the_filter_is_not_found_rather_than_leaked() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        seed_mixed_history(&repo, &conv, 20).await;
+
+        // m012 is the 12th message: `11 % 5 == 1`, so its type is `thinking`.
+        let result = repo
+            .list_messages_page_of_types(
+                &conv.user_id,
+                &conv.id,
+                &MessagePageParams {
+                    limit: 3,
+                    direction: MessagePageDirection::Anchor {
+                        message_id: "m012".to_string(),
+                    },
+                },
+                &text_only(),
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(DbError::NotFound(_))),
+            "an anchor the filter excludes has no place in the page, got {:?}",
+            result.map(|page| page.items.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+        );
+
+        // Unfiltered, the very same anchor still works.
+        let page = repo
+            .list_messages_page_of_types(
+                &conv.user_id,
+                &conv.id,
+                &MessagePageParams {
+                    limit: 3,
+                    direction: MessagePageDirection::Anchor {
+                        message_id: "m012".to_string(),
+                    },
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(page.items.iter().any(|m| m.id == "m012"));
     }
 
     #[tokio::test]

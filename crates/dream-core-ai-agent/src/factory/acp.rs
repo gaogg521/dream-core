@@ -250,18 +250,21 @@ fn claude_bridge_base_url(raw: &str) -> String {
     root.trim_end_matches('/').to_owned()
 }
 
-/// Resolve the context-window size (in tokens) of the provider/model backing
-/// an enabled Codex bridge config, if the saved provider row has one on
-/// file. Codex's own model catalog only knows built-in OpenAI-family models
-/// — pointing it at an arbitrary custom model logs a "metadata not found,
+/// Read what the launch policy needs to know about the provider behind an
+/// enabled Codex bridge — today just its context-window size in tokens.
+///
+/// Codex's own model catalog only knows built-in OpenAI-family models, so
+/// pointing it at an arbitrary custom model logs a "metadata not found,
 /// defaulting to fallback" warning and manages the context/output token
-/// budget conservatively. `config.toml`'s top-level `model_context_window`
-/// override exists precisely for this (confirmed present as a real
-/// `ConfigToml` struct field by inspecting the installed `codex.exe`
-/// binary's own string table, since Codex ships no machine-readable schema
-/// doc). Returns `None` (and Codex keeps using its fallback default) when
-/// the bridge is disabled, unconfigured, or the saved provider has no
-/// context length on file — this is a value-add, not a required field.
+/// budget conservatively. The top-level `model_context_window` override
+/// exists precisely for this; it is a real typed field, verified by sending
+/// `{model_context_window: "nope"}` to the bundled binary's `thread/start`
+/// and getting ``invalid type: string "nope", expected i64``.
+///
+/// Every failure resolves to `CodexBridgeProviderFacts::default()` — a
+/// disabled or unconfigured bridge, a provider row that is gone, a lookup
+/// error, or a row with no context length on file. Codex then keeps its own
+/// fallback: this is a value-add, not a required field.
 async fn resolve_codex_bridge_provider_facts(
     deps: &AgentFactoryDeps,
     user_id: &str,
