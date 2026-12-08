@@ -279,7 +279,6 @@ async fn resolve_codex_bridge_provider_facts(
     match deps.provider_repo.find_by_id(user_id, provider_id).await {
         Ok(Some(row)) => CodexBridgeProviderFacts {
             context_window: row.context_limit,
-            is_enterprise_managed: row.managed_by.as_deref() == Some(ENTERPRISE_MANAGED_PROVIDER),
         },
         Ok(None) => CodexBridgeProviderFacts::default(),
         Err(error) => {
@@ -288,10 +287,6 @@ async fn resolve_codex_bridge_provider_facts(
         }
     }
 }
-
-/// `providers.managed_by` value marking a row materialized from a company
-/// model channel rather than configured by the person themselves.
-const ENTERPRISE_MANAGED_PROVIDER: &str = "enterprise";
 
 /// Resolve the image policy for the model actually configured behind a
 /// Claude/Codex bridge. This is deliberately done while the session is built:

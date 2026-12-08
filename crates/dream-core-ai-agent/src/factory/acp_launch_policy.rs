@@ -34,18 +34,22 @@ const CODEX_MODEL_PROVIDER_ENV_KEY: &str = "MODEL_PROVIDER";
 /// app-provisioned throwaway workspace can never accumulate any (see
 /// `super::acp::apply_shared_auto_memory`) — Codex keeps one global memory
 /// store and records the working directory only as a `cwd:` field inside each
-/// entry. Verified on a real install (codex-cli 0.172.0): `memories` is a
-/// stable, default-on feature (`codex features list`), `threads.memory_mode`
-/// defaults to `'enabled'`, the managed `codex-acp` wrapper never overrides
-/// it, the whole `memory_summary.md` is injected verbatim between
-/// `MEMORY_SUMMARY BEGINS/ENDS` markers, and recall is a keyword search over
-/// all of `MEMORY.md` — no filtering by working directory anywhere. A rollout
-/// captured from a provisioned workspace
+/// entry — which the extraction prompt itself calls a hint: "Treat
+/// rollout-level metadata (for example rollout cwd hints) as a starting
+/// hint,". Verified on a real install (codex-cli 0.172.0, with the feature on
+/// — it is off by default, see `CODEX_FEATURES_KEY`): `threads.memory_mode`
+/// defaults to `'enabled'` and the managed `codex-acp` wrapper never
+/// overrides it, the whole `memory_summary.md` is injected verbatim between
+/// `MEMORY_SUMMARY BEGINS/ENDS` markers, recall is a keyword search over all
+/// of `MEMORY.md`, and consolidation groups by `task_group`
+/// (`<cwd_or_workflow_bucket>`) — so no layer filters by working directory.
+/// A rollout captured from a provisioned workspace
 /// (`.../conversations/<date>/codex-temp-<id>`) carried an 8.9 KB summary
 /// built from the operator's own terminal Codex sessions, and stage-1
 /// extraction wrote that conversation's memory back into the same shared
-/// store. So Codex already both accumulates across conversations and shares
-/// with a separately installed Codex, for free.
+/// store. So once the feature is on, Codex both accumulates across
+/// conversations and shares with a separately installed Codex, for free, and
+/// an app-provisioned workspace needs no special handling.
 ///
 /// Isolating this variable the way the Claude bridge isolates
 /// `CLAUDE_CONFIG_DIR` would silently destroy both halves of that — and sign
@@ -81,43 +85,35 @@ const CODEX_FEATURES_KEY: &str = "features";
 const CODEX_MEMORIES_FEATURE_KEY: &str = "memories";
 
 /// Codex's `[memories]` table (`MemoriesToml`, 15 fields, read off the
-/// binary's own string table). `generate_memories` governs the *background*
-/// half of the memory system — the `memory_stage1` extraction and
-/// `memory_consolidate_global` consolidation jobs, which call a model on
-/// their own schedule, under whatever provider the session was configured
-/// with.
+/// binary's own string table). The *background* half of the memory system —
+/// the `memory_stage1` extraction and `memory_consolidate_global`
+/// consolidation jobs — calls a model on its own schedule, under whatever
+/// provider the session was configured with, and names its own default
+/// extraction model.
 ///
-/// That is the half worth gating. When the bridge points Codex at a company
-/// model channel the company is paying for every call by design, memory jobs
-/// included, and the traffic is as auditable as the rest. When it points at a
-/// channel the person set up themselves, those jobs would quietly spend their
-/// own quota on work they never asked for — and can fail outright: this
-/// machine's `memories_1.sqlite` still holds three `memory_stage1` jobs that
-/// died with `model "…" not found` against a `127.0.0.1:<port>/v1/responses`
-/// bridge endpoint.
+/// A bridged channel need not carry that model at all: this machine's
+/// `memories_1.sqlite` still holds three `memory_stage1` jobs that died with
+/// `model "…" not found` against a `127.0.0.1:<port>/v1/responses` bridge
+/// endpoint — so the writing half of memory was simply not happening for a
+/// bridged session, silently. Both jobs are therefore pinned to the one model
+/// the bridge is known to serve: the session's own.
 ///
-/// Reading memory stays on either way. That cost lands inside the turn the
-/// person actually started, not in a background job, and it is where the
-/// whole benefit is.
+/// Nothing here turns generation off. Someone who never installed Codex
+/// reaches a model only through this bridge, so the bridged case is the only
+/// case in which they accumulate anything at all.
 const CODEX_MEMORIES_KEY: &str = "memories";
-const CODEX_MEMORIES_GENERATE_KEY: &str = "generate_memories";
+const CODEX_MEMORIES_EXTRACT_MODEL_KEY: &str = "extract_model";
+const CODEX_MEMORIES_CONSOLIDATION_MODEL_KEY: &str = "consolidation_model";
 
 /// What the launch policy needs to know about the provider behind an enabled
 /// Codex bridge. Every field defaults to "nothing known", which is also what
-/// an off/unconfigured bridge and every failed provider lookup resolve to —
-/// so a missing row can never silently promote a personal channel to a
-/// company one.
+/// an off/unconfigured bridge and every failed provider lookup resolve to.
 #[derive(Default, Clone, Copy)]
 pub(super) struct CodexBridgeProviderFacts {
     /// Context-window size (tokens) on file for the bridged provider. Fills
     /// `CODEX_CONFIG`'s `model_context_window` so Codex doesn't fall back to
     /// conservative defaults for a model its own catalog has never heard of.
     pub context_window: Option<i64>,
-    /// Whether this provider was materialized from a company model channel
-    /// (`providers.managed_by == "enterprise"`) rather than configured by the
-    /// person themselves. Decides who pays for Codex's background memory
-    /// jobs — see `CODEX_MEMORIES_GENERATE_KEY`.
-    pub is_enterprise_managed: bool,
 }
 
 pub(super) struct AcpLaunchPolicyInput<'a> {
@@ -266,20 +262,16 @@ fn append_codex_bridge_config(
     );
     *model_provider = Some(CODEX_BRIDGE_PROVIDER_ID.to_owned());
 
-    // See CODEX_MEMORIES_GENERATE_KEY. A company channel pays for its own
-    // traffic; a channel the person set up themselves should not be funding
-    // Codex's background extraction and consolidation jobs.
-    if !provider.is_enterprise_managed {
-        codex_config.insert(
-            CODEX_MEMORIES_KEY.to_owned(),
-            json!({CODEX_MEMORIES_GENERATE_KEY: false}),
-        );
-        tracing::info!(
-            provider_id,
-            "codex-bridge: memory generation left off — the bridged channel is the person's own, \
-             not a company one, so background memory jobs would spend their quota"
-        );
-    }
+    // See CODEX_MEMORIES_KEY: the background jobs have to name a model this
+    // bridge serves, or they die with `model not found` and nothing is ever
+    // written.
+    codex_config.insert(
+        CODEX_MEMORIES_KEY.to_owned(),
+        json!({
+            CODEX_MEMORIES_EXTRACT_MODEL_KEY: model,
+            CODEX_MEMORIES_CONSOLIDATION_MODEL_KEY: model,
+        }),
+    );
 
     command_spec.env.push(dream_core_common::EnvVar {
         name: CODEX_BRIDGE_TOKEN_ENV_KEY.to_owned(),
@@ -664,7 +656,6 @@ mod tests {
             "http://127.0.0.1:49152",
             CodexBridgeProviderFacts {
                 context_window: Some(128_000),
-                is_enterprise_managed: false,
             },
         );
 
@@ -861,7 +852,7 @@ mod tests {
 
     /// Run the full launch policy for a codex agent and hand back the
     /// resulting `CODEX_CONFIG` JSON.
-    fn codex_config_for(bridge: Option<&CodexBridgeConfig>, provider_is_enterprise_managed: bool) -> Value {
+    fn codex_config_for(bridge: Option<&CodexBridgeConfig>) -> Value {
         let mut command_spec = CommandSpec {
             command: "node".into(),
             args: vec!["codex-acp.js".into()],
@@ -880,10 +871,7 @@ mod tests {
                 codex_bridge_config: bridge,
                 local_base_url: "http://127.0.0.1:49152",
                 claude_bridge_env: None,
-                codex_bridge_provider: CodexBridgeProviderFacts {
-                    context_window: None,
-                    is_enterprise_managed: provider_is_enterprise_managed,
-                },
+                codex_bridge_provider: CodexBridgeProviderFacts::default(),
             },
         );
 
@@ -896,7 +884,7 @@ mod tests {
     #[test]
     fn codex_launches_turn_the_opt_in_memory_feature_on() {
         for bridge in [None, Some(bridge_config(true, Some("prov-1"), Some("kimi-k3")))] {
-            let codex_config = codex_config_for(bridge.as_ref(), false);
+            let codex_config = codex_config_for(bridge.as_ref());
             assert_eq!(
                 codex_config[CODEX_FEATURES_KEY][CODEX_MEMORIES_FEATURE_KEY],
                 json!(true),
@@ -908,50 +896,40 @@ mod tests {
         }
     }
 
-    /// See `CODEX_MEMORIES_GENERATE_KEY`. The background extraction and
-    /// consolidation jobs run against whatever provider the session was
-    /// configured with, so a personal channel must not be left funding them.
+    /// See `CODEX_MEMORIES_KEY`. A bridged session is the only way the
+    /// bundled Codex reaches a model at all, so it is also the only case in
+    /// which such a person accumulates memory — and the background jobs get
+    /// there only if they name a model this bridge serves.
     #[test]
-    fn a_personal_bridged_channel_does_not_fund_background_memory_jobs() {
+    fn a_bridged_channel_writes_memory_with_the_model_the_bridge_serves() {
         let config = bridge_config(true, Some("prov-1"), Some("kimi-k3"));
-        let codex_config = codex_config_for(Some(&config), false);
+        let codex_config = codex_config_for(Some(&config));
 
-        assert_eq!(
-            codex_config[CODEX_MEMORIES_KEY][CODEX_MEMORIES_GENERATE_KEY],
-            json!(false),
-            "a bridge pointed at the person's own channel must leave memory generation off"
-        );
-        assert_eq!(
-            codex_config[CODEX_FEATURES_KEY][CODEX_MEMORIES_FEATURE_KEY],
-            json!(true),
-            "reading memory stays on — that cost is inside the turn the person started"
-        );
-    }
-
-    /// The mirror image: a company channel pays for its own traffic by
-    /// design, memory jobs included, so nothing is suppressed there.
-    #[test]
-    fn a_company_bridged_channel_keeps_background_memory_jobs() {
-        let config = bridge_config(true, Some("prov-1"), Some("kimi-k3"));
-        let codex_config = codex_config_for(Some(&config), true);
-
+        for key in [CODEX_MEMORIES_EXTRACT_MODEL_KEY, CODEX_MEMORIES_CONSOLIDATION_MODEL_KEY] {
+            assert_eq!(
+                codex_config[CODEX_MEMORIES_KEY][key],
+                json!("kimi-k3"),
+                "{key} must be the bridged model; Codex's own default is one this endpoint \
+                 has never heard of, and the job then dies with `model not found`"
+            );
+        }
         assert!(
-            codex_config.get(CODEX_MEMORIES_KEY).is_none(),
-            "an enterprise-managed channel must not have memory generation suppressed, got {:?}",
-            codex_config.get(CODEX_MEMORIES_KEY)
+            codex_config[CODEX_MEMORIES_KEY].get("generate_memories").is_none(),
+            "writing must be left on — nothing here is entitled to withhold it, got {:?}",
+            codex_config[CODEX_MEMORIES_KEY]
         );
     }
 
     /// With no bridge there is no channel of ours in the path at all: Codex
-    /// uses its own login, so suppressing its memory jobs would only take
-    /// away a feature the person is already paying OpenAI for.
+    /// uses its own login, and anything we put in `[memories]` would override
+    /// a config that person wrote themselves.
     #[test]
-    fn an_unbridged_codex_keeps_background_memory_jobs() {
-        let codex_config = codex_config_for(None, false);
+    fn an_unbridged_codex_is_left_to_its_own_memory_settings() {
+        let codex_config = codex_config_for(None);
 
         assert!(
             codex_config.get(CODEX_MEMORIES_KEY).is_none(),
-            "an unbridged Codex must not have memory generation suppressed, got {:?}",
+            "an unbridged Codex must keep its own [memories] table, got {:?}",
             codex_config.get(CODEX_MEMORIES_KEY)
         );
     }
