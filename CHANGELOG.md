@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.113](https://github.com/gaogg521/dream-core/compare/v0.1.112...v0.1.113) (2026-12-09)
+
+
+### Miscellaneous Chores
+
+* 补发 0.1.113 让 main 与发布 tag 对齐 ([bc3661a](https://github.com/gaogg521/dream-core/commit/bc3661a7f591e2d415ecc6edd1647399d93ba548))
+
 ## [0.1.112](https://github.com/gaogg521/dream-core/compare/v0.1.111...v0.1.112) (2026-12-08)
 
 
