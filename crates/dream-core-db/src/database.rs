@@ -1,13 +1,13 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 use sqlx::migrate::Migrator;
 use sqlx::pool::PoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
-use sqlx::{Sqlite, SqlitePool};
+use sqlx::{ConnectOptions, Sqlite, SqlitePool};
 use tracing::{error, info, warn};
 
 use crate::error::DbError;
@@ -48,6 +48,17 @@ pub fn latest_known_migration_version() -> Option<i64> {
 #[derive(Clone, Debug)]
 pub struct Database {
     pool: SqlitePool,
+    /// Single-connection pool used only by the post-startup integrity check.
+    ///
+    /// It exists so the check does not borrow from `pool` for the seconds it
+    /// takes to read every page, and so its statement is exempt from sqlx's
+    /// slow-statement warning. It must be a pool rather than a bare
+    /// `SqliteConnection`: `close()` is the one gate that guarantees no SQLite
+    /// handle on this file is still open, and on Windows a leftover handle
+    /// makes the corruption-recovery rename fail with
+    /// `ERROR_SHARING_VIOLATION`, naming no other program because the holder is
+    /// this process.
+    integrity_pool: Option<SqlitePool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,8 +109,15 @@ impl Database {
     }
 
     /// Closes all connections in the pool.
+    ///
+    /// Also closes the integrity-check pool, which may still be reading the
+    /// file. Waiting for it is deliberate: the caller's next move may be to
+    /// rename this file, and that needs every handle gone.
     pub async fn close(&self) {
         self.pool.close().await;
+        if let Some(pool) = &self.integrity_pool {
+            pool.close().await;
+        }
     }
 }
 
@@ -191,7 +209,10 @@ pub async fn init_database_memory() -> Result<Database, DbError> {
     ensure_system_user(&pool).await?;
 
     info!("In-memory database initialized");
-    Ok(Database { pool })
+    Ok(Database {
+        pool,
+        integrity_pool: None,
+    })
 }
 
 /// Copy the legacy `dream.db` to the new target path if the target does not exist.
@@ -310,7 +331,7 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
     pool.close().await;
     let pool = PoolOptions::<Sqlite>::new()
         .max_connections(MAX_CONNECTIONS)
-        .connect_with(opts)
+        .connect_with(opts.clone())
         .await
         .map_err(|e| DatabaseInitError::new("database.reopen", DbError::Query(e)))?;
 
@@ -322,8 +343,27 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
     }
 
     info!("Database initialized at {}", path.display());
-    spawn_quick_check(&pool, path);
-    Ok(Database { pool })
+    let integrity_pool = open_integrity_pool(opts, path).await;
+    if let Some(pool) = integrity_pool.clone() {
+        spawn_quick_check(pool, path);
+    }
+    Ok(Database { pool, integrity_pool })
+}
+
+/// Opens the single connection the integrity check runs on.
+///
+/// `create_if_missing(false)`: the database is already open by this point, so a
+/// missing file means the path is wrong and the check must say so instead of
+/// conjuring an empty file that passes.
+async fn open_integrity_pool(opts: SqliteConnectOptions, path: &Path) -> Option<SqlitePool> {
+    let opts = opts.create_if_missing(false).disable_statement_logging();
+    match PoolOptions::<Sqlite>::new().max_connections(1).connect_with(opts).await {
+        Ok(pool) => Some(pool),
+        Err(e) => {
+            warn!(path = %path.display(), "Database quick_check could not open the file: {e}");
+            None
+        }
+    }
 }
 
 /// Check the file's page structure in the background and shout if it is damaged.
@@ -333,35 +373,96 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
 /// works. Startup recovery cannot see that, so this runs once per start (off the
 /// startup path: `quick_check` reads every page) and leaves a log line that names the
 /// file, instead of the damage surfacing as an inexplicably empty history.
-fn spawn_quick_check(pool: &SqlitePool, path: &Path) {
-    let pool = pool.clone();
+///
+/// It runs on a connection of its own rather than on the shared pool. Reading every
+/// page of a large database takes real time — 15 s on an 810 MB file in the field —
+/// and the pool has only `MAX_CONNECTIONS`, so borrowing one of them for that long
+/// took a fifth of the pool out of service during the exact moment the UI fires its
+/// opening burst of list queries.
+///
+/// The statement is also exempt from sqlx's slow-statement warning (`WARN` for
+/// anything over a second, by default). It is slow by design, and a line in the log
+/// that reads like a fault every single start is worse than no line: it was one of
+/// the warnings in a field report that had to be triaged before it could be dismissed.
+/// The duration is reported here instead, as the fact it is.
+fn spawn_quick_check(pool: SqlitePool, path: &Path) {
     let path = path.to_path_buf();
     tokio::spawn(async move {
-        match sqlx::query_scalar::<_, String>("PRAGMA quick_check(1)")
-            .fetch_one(&pool)
-            .await
-        {
-            Ok(verdict) if verdict.eq_ignore_ascii_case("ok") => {}
-            Ok(verdict) => error!(
+        let verdict = run_quick_check(&pool).await;
+        // Release the handle as soon as the check is done, so it is not held
+        // for the life of the process. Harmless if `Database::close` got here
+        // first — closing a closed pool is a no-op.
+        pool.close().await;
+        match verdict {
+            IntegrityVerdict::Ok { elapsed } => info!(
+                path = %path.display(),
+                elapsed_ms = elapsed.as_millis() as u64,
+                "Database quick_check passed"
+            ),
+            IntegrityVerdict::Damaged { verdict } => error!(
                 code = "DATABASE_FILE_DAMAGED",
                 path = %path.display(),
                 verdict,
                 "Database quick_check found damage; reads of the affected tables will fail"
             ),
-            Err(e) => {
-                let e = DbError::Query(e);
-                if e.is_corruption() {
-                    error!(
-                        code = "DATABASE_FILE_DAMAGED",
-                        path = %path.display(),
-                        "Database quick_check could not read the file: it is damaged"
-                    );
-                } else {
-                    warn!(path = %path.display(), "Database quick_check did not complete: {e}");
-                }
+            IntegrityVerdict::Unreadable => error!(
+                code = "DATABASE_FILE_DAMAGED",
+                path = %path.display(),
+                "Database quick_check could not read the file: it is damaged"
+            ),
+            IntegrityVerdict::Incomplete(e) => {
+                warn!(path = %path.display(), "Database quick_check did not complete: {e}")
+            }
+            IntegrityVerdict::Unopenable(e) => {
+                warn!(path = %path.display(), "Database quick_check could not open the file: {e}")
             }
         }
     });
+}
+
+/// What the integrity check found. Separated from the logging above so it can
+/// be exercised against real files, damaged ones included.
+#[derive(Debug)]
+enum IntegrityVerdict {
+    /// The file's pages are intact.
+    Ok { elapsed: Duration },
+    /// SQLite named the damage.
+    Damaged { verdict: String },
+    /// SQLite could not read far enough to name it.
+    Unreadable,
+    /// The check did not finish for a reason other than damage (locked file,
+    /// interrupted, out of memory).
+    Incomplete(DbError),
+    /// A connection could not be opened at all.
+    Unopenable(String),
+}
+
+/// Reads every page of the database on the integrity pool's one connection.
+async fn run_quick_check(pool: &SqlitePool) -> IntegrityVerdict {
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(e) => return IntegrityVerdict::Unopenable(e.to_string()),
+    };
+
+    let started = Instant::now();
+    let verdict = sqlx::query_scalar::<_, String>("PRAGMA quick_check(1)")
+        .fetch_one(&mut *conn)
+        .await;
+    let elapsed = started.elapsed();
+    drop(conn);
+
+    match verdict {
+        Ok(verdict) if verdict.eq_ignore_ascii_case("ok") => IntegrityVerdict::Ok { elapsed },
+        Ok(verdict) => IntegrityVerdict::Damaged { verdict },
+        Err(e) => {
+            let e = DbError::Query(e);
+            if e.is_corruption() {
+                IntegrityVerdict::Unreadable
+            } else {
+                IntegrityVerdict::Incomplete(e)
+            }
+        }
+    }
 }
 
 /// Path of the cross-process advisory lock file used to serialize concurrent
@@ -944,6 +1045,90 @@ fn is_corruption_like_error(err: &DbError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connection options for a database file, as `init_database` builds them.
+    fn file_opts(path: &Path) -> SqliteConnectOptions {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+            .journal_mode(SqliteJournalMode::Wal)
+    }
+
+    #[tokio::test]
+    async fn the_integrity_check_opens_a_real_database_on_its_own_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("one-backend.db");
+        let db = init_database(&path).await.expect("init");
+
+        // Its own connection, not one borrowed from the pool: reading every
+        // page of a large file took 15 s in the field, and the pool only has
+        // MAX_CONNECTIONS to lend.
+        let integrity = open_integrity_pool(file_opts(&path), &path)
+            .await
+            .expect("integrity pool");
+        let verdict = run_quick_check(&integrity).await;
+        integrity.close().await;
+        assert!(
+            matches!(verdict, IntegrityVerdict::Ok { .. }),
+            "a freshly migrated database should pass: {verdict:?}"
+        );
+
+        // The pool is untouched and still serves queries.
+        sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(db.pool())
+            .await
+            .expect("pool still usable");
+    }
+
+    #[tokio::test]
+    async fn damage_written_into_the_file_is_still_caught() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("one-backend.db");
+        {
+            let db = init_database(&path).await.expect("init");
+            // Checkpoint and close so the damage below is what a reader sees.
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(db.pool())
+                .await
+                .expect("checkpoint");
+            db.pool.close().await;
+        }
+
+        // Overwrite a page in the middle of the file, leaving page 1 (the
+        // header) intact — exactly the shape that opens fine and then fails one
+        // list query with a bare 500.
+        let mut bytes = std::fs::read(&path).expect("read db");
+        let page_size = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
+        let page_size = if page_size <= 1 { 65536 } else { page_size };
+        assert!(bytes.len() > page_size * 3, "need a few pages to damage one");
+        let start = page_size * 2;
+        bytes[start..start + page_size].fill(0x5a);
+        std::fs::write(&path, &bytes).expect("write damaged db");
+
+        let integrity = open_integrity_pool(file_opts(&path), &path)
+            .await
+            .expect("integrity pool");
+        let verdict = run_quick_check(&integrity).await;
+        integrity.close().await;
+        assert!(
+            matches!(verdict, IntegrityVerdict::Damaged { .. } | IntegrityVerdict::Unreadable),
+            "a damaged page must still be reported: {verdict:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_reported_rather_than_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("not-there.db");
+
+        assert!(
+            open_integrity_pool(file_opts(&path), &path).await.is_none(),
+            "the check must not conjure an empty file that passes"
+        );
+        assert!(!path.exists(), "nothing should have been created");
+    }
 
     /// Hash exactly the way sqlx does, so the fixtures below stand in for a row
     /// that a differently-configured checkout really would have written.
