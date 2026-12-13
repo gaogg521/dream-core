@@ -107,6 +107,12 @@ pub(super) async fn build(
         }
     }
 
+    // Bind both live and frozen browser MCP configurations to this conversation.
+    for (name, server) in &mut extra_mcp_servers {
+        if let Some((key, value)) = super::session_mcp::browser_conversation_env(name, &ctx.conversation_id) {
+            server.env.get_or_insert_with(HashMap::new).insert(key, value);
+        }
+    }
     if !extra_mcp_servers.is_empty() {
         info!(
             conversation_id = %ctx.conversation_id,

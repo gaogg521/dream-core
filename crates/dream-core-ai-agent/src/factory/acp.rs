@@ -1088,6 +1088,7 @@ async fn row_to_sdk_mcp_server(
             for entry in [
                 media_workspace_env(&row.name, workspace),
                 media_conversation_env(&row.name, conversation_id),
+                super::session_mcp::browser_conversation_env(&row.name, conversation_id),
             ]
             .into_iter()
             .flatten()
@@ -1158,7 +1159,13 @@ async fn session_server_to_sdk_mcp_server(
             }
             // …and which conversation it is generating for, so a media charge
             // can be traced back to where it happened.
-            if let Some(entry) = media_conversation_env(&server.name, conversation_id) {
+            for entry in [
+                media_conversation_env(&server.name, conversation_id),
+                super::session_mcp::browser_conversation_env(&server.name, conversation_id),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 entries.retain(|(name, _)| name != &entry.0);
                 entries.push(entry);
             }

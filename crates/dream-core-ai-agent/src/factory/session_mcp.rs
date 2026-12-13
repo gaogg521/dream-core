@@ -223,6 +223,26 @@ pub(crate) fn guard_mcp_selection(
     }
 }
 
+/// The browser controller and page reader must address the same desktop webview.
+pub(super) fn browser_conversation_env(name: &str, conversation_id: &str) -> Option<(String, String)> {
+    if conversation_id.trim().is_empty() || !matches!(name, "one-browser" | "aionui-browser" | "one-page-reader") {
+        return None;
+    }
+    Some((crate::types::CONVERSATION_ID_ENV.into(), conversation_id.into()))
+}
+
+#[test]
+fn scoped_browser_tools_only() {
+    for name in ["one-browser", "aionui-browser", "one-page-reader"] {
+        assert_eq!(
+            browser_conversation_env(name, "conv-a"),
+            Some(("ONE_CONVERSATION_ID".into(), "conv-a".into()))
+        );
+    }
+    assert!(browser_conversation_env("one-browser", " ").is_none());
+    assert!(browser_conversation_env("custom", "conv-a").is_none());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
