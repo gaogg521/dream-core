@@ -177,7 +177,7 @@ impl ConversationTurnOrchestrator {
                 // `Session not found` on every turn until the row was cleared.
                 //
                 // This is the build path — the terminal-error eviction in
-                // `evict_acp_task_after_terminal_error` never runs here, which is
+                // `evict_task_after_terminal_error` never runs here, which is
                 // why clearing there alone did not fix it.
                 self.service
                     .clear_persisted_acp_session_after_disown(&input.user_id, &input.conv_id, send_error.code())
@@ -674,7 +674,7 @@ impl ConversationTurnOrchestrator {
                         "conversation turn auto replay starting"
                     );
                     self.service
-                        .evict_acp_task_after_terminal_error(
+                        .evict_task_after_terminal_error(
                             &input.user_id,
                             &conv_id,
                             attempt_result.agent_type,
@@ -712,9 +712,9 @@ impl ConversationTurnOrchestrator {
 
                     match AgentHealthPolicy::decide(attempt_result.agent_type, &attempt_result.outcome, lifecycle) {
                         AgentHealthAction::Keep => {}
-                        AgentHealthAction::EvictAcpTask { .. } => {
+                        AgentHealthAction::EvictTask { .. } => {
                             self.service
-                                .evict_acp_task_after_terminal_error(
+                                .evict_task_after_terminal_error(
                                     &input.user_id,
                                     &conv_id,
                                     attempt_result.agent_type,

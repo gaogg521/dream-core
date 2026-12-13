@@ -7,7 +7,7 @@ use crate::stream_relay::RelayOutcome;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentHealthAction {
     Keep,
-    EvictAcpTask {
+    EvictTask {
         error_code: Option<AgentErrorCode>,
         retryable: Option<bool>,
         clear_model_seed: bool,
@@ -28,12 +28,23 @@ impl AgentHealthPolicy {
         ) {
             return AgentHealthAction::Keep;
         }
-        if agent_type != AgentType::Acp || !outcome.terminal.is_error() {
+        // A task that ended a turn in error is kept only if rebuilding it
+        // cannot help. For both backends it can:
+        //
+        //  - ACP: the CLI may have disowned our session id, or died outright.
+        //  - DreamEngine: the provider row (base URL, key, headers) is read
+        //    once, when the task is built, and baked into the engine. Keeping
+        //    a task that just failed on a bad model means the user can fix the
+        //    key in settings, send again in the same conversation, and hit the
+        //    identical error from the stale config — forever, because
+        //    `get_or_build_task` only rebuilds when the *model id* changes.
+        //    Starting a new conversation was the only way out.
+        if !matches!(agent_type, AgentType::Acp | AgentType::DreamEngine) || !outcome.terminal.is_error() {
             return AgentHealthAction::Keep;
         }
 
         let error_code = outcome.terminal.code();
-        AgentHealthAction::EvictAcpTask {
+        AgentHealthAction::EvictTask {
             error_code,
             retryable: outcome.terminal.retryable(),
             clear_model_seed: error_code == Some(AgentErrorCode::UserLlmProviderModelNotFound),
@@ -70,11 +81,46 @@ mod tests {
         let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
         assert!(matches!(
             AgentHealthPolicy::decide(AgentType::Acp, &outcome, RuntimeLifecycleState::Active),
-            AgentHealthAction::EvictAcpTask {
+            AgentHealthAction::EvictTask {
                 clear_model_seed: false,
                 ..
             }
         ));
+    }
+
+    /// The bug this policy exists to prevent, for the built-in engine: the
+    /// provider row is read once at build time, so a task kept after a bad-key
+    /// turn keeps failing with that key even after the user fixes it — and
+    /// `get_or_build_task` only rebuilds when the model *id* changes, so the
+    /// same model with a corrected key reuses the broken task forever.
+    #[test]
+    fn dream_engine_terminal_error_evicts_task() {
+        let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
+        assert!(matches!(
+            AgentHealthPolicy::decide(AgentType::DreamEngine, &outcome, RuntimeLifecycleState::Active),
+            AgentHealthAction::EvictTask { .. }
+        ));
+    }
+
+    #[test]
+    fn dream_engine_finish_keeps_task() {
+        let outcome = RelayOutcome::default();
+        assert_eq!(
+            AgentHealthPolicy::decide(AgentType::DreamEngine, &outcome, RuntimeLifecycleState::Active),
+            AgentHealthAction::Keep,
+            "a turn that ended normally must not throw the engine away"
+        );
+    }
+
+    /// Shutting down is not a health problem; killing there races the
+    /// teardown that is already running.
+    #[test]
+    fn dream_engine_error_during_shutdown_keeps_task() {
+        let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
+        assert_eq!(
+            AgentHealthPolicy::decide(AgentType::DreamEngine, &outcome, RuntimeLifecycleState::ShuttingDown),
+            AgentHealthAction::Keep
+        );
     }
 
     #[test]
@@ -82,18 +128,21 @@ mod tests {
         let outcome = error_outcome(Some(AgentErrorCode::UserLlmProviderModelNotFound));
         assert!(matches!(
             AgentHealthPolicy::decide(AgentType::Acp, &outcome, RuntimeLifecycleState::Active),
-            AgentHealthAction::EvictAcpTask {
+            AgentHealthAction::EvictTask {
                 clear_model_seed: true,
                 ..
             }
         ));
     }
 
+    /// Eviction is for backends that hold a task between turns. Antigravity
+    /// spawns a process per turn, so there is nothing stale to throw away and
+    /// killing would only add work.
     #[test]
-    fn non_acp_terminal_error_keeps_task() {
+    fn per_turn_backend_terminal_error_keeps_task() {
         let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
         assert_eq!(
-            AgentHealthPolicy::decide(AgentType::DreamEngine, &outcome, RuntimeLifecycleState::Active),
+            AgentHealthPolicy::decide(AgentType::Antigravity, &outcome, RuntimeLifecycleState::Active),
             AgentHealthAction::Keep
         );
     }
@@ -115,7 +164,7 @@ mod tests {
         let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
         assert!(matches!(
             AgentHealthPolicy::decide(AgentType::Acp, &outcome, RuntimeLifecycleState::Cancelling),
-            AgentHealthAction::EvictAcpTask {
+            AgentHealthAction::EvictTask {
                 clear_model_seed: false,
                 ..
             }

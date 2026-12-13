@@ -276,7 +276,14 @@ impl ConversationService {
         }
     }
 
-    pub(crate) async fn evict_acp_task_after_terminal_error(
+    /// Drop the worker task after a turn ended in error, so the next turn in
+    /// this conversation is built from scratch — current provider row, fresh
+    /// session — instead of reusing the one that just failed.
+    ///
+    /// The session/model cleanups below are ACP-specific (they key off ACP
+    /// error codes); for the dream engine the kill alone is the fix, because
+    /// everything it got wrong came from the config it read at build time.
+    pub(crate) async fn evict_task_after_terminal_error(
         &self,
         user_id: &str,
         conversation_id: &str,
@@ -284,7 +291,7 @@ impl ConversationService {
         outcome: &RelayOutcome,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> bool {
-        if agent_type != AgentType::Acp || !outcome.terminal.is_error() {
+        if !matches!(agent_type, AgentType::Acp | AgentType::DreamEngine) || !outcome.terminal.is_error() {
             return false;
         }
 
@@ -297,17 +304,19 @@ impl ConversationService {
             error_code = ?error_code,
             retryable = ?retryable,
             reason = ?AgentKillReason::AgentErrorRecovery,
-            "ACP task marked unhealthy after terminal error; evicting task"
+            "agent task marked unhealthy after terminal error; evicting task"
         );
         task_manager
             .kill_and_wait(conversation_id, Some(AgentKillReason::AgentErrorRecovery))
             .await;
-        self.clear_persisted_acp_session_after_disown(user_id, conversation_id, error_code)
-            .await;
-        self.clear_persisted_acp_model_after_model_error(user_id, conversation_id, error_code)
-            .await;
-        self.clear_conversation_model_seed_after_model_error(user_id, conversation_id, error_code)
-            .await;
+        if agent_type == AgentType::Acp {
+            self.clear_persisted_acp_session_after_disown(user_id, conversation_id, error_code)
+                .await;
+            self.clear_persisted_acp_model_after_model_error(user_id, conversation_id, error_code)
+                .await;
+            self.clear_conversation_model_seed_after_model_error(user_id, conversation_id, error_code)
+                .await;
+        }
         info!(
             conversation_id,
             ?agent_type,
@@ -315,7 +324,7 @@ impl ConversationService {
             retryable = ?retryable,
             elapsed_ms = now_ms().saturating_sub(started_at),
             reason = ?AgentKillReason::AgentErrorRecovery,
-            "ACP task eviction completed after terminal error"
+            "agent task eviction completed after terminal error"
         );
         true
     }

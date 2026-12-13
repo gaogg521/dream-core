@@ -6774,8 +6774,14 @@ async fn send_message_keeps_acp_task_after_normal_finish() {
     assert_eq!(task_mgr.active_count(), 1);
 }
 
+/// The dream engine reads the provider row (base URL, key, headers) once, when
+/// its task is built. A task kept after a failed turn therefore keeps failing
+/// on the same bad config even after the user has fixed it in settings —
+/// `get_or_build_task` reuses it unless the model *id* changed, so "same model,
+/// corrected key" never rebuilt and opening a new conversation was the only way
+/// out. Ending a turn in error has to drop the task.
 #[tokio::test]
-async fn send_message_does_not_evict_non_acp_task_after_terminal_error() {
+async fn send_message_evicts_dream_engine_task_after_terminal_error() {
     let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
     let task_mgr = Arc::new(MockTaskManager::new());
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
@@ -6798,8 +6804,8 @@ async fn send_message_does_not_evict_non_acp_task_after_terminal_error() {
         .unwrap();
     wait_for_turn_released(&svc, &conv.id).await;
 
-    assert_eq!(task_mgr.kill_count(), 0);
-    assert_eq!(task_mgr.active_count(), 1);
+    assert_eq!(task_mgr.kill_count(), 1, "the failed task must be dropped");
+    assert_eq!(task_mgr.active_count(), 0, "the next turn has to build a fresh one");
 }
 
 #[tokio::test]
@@ -9620,7 +9626,7 @@ async fn session_not_found_clears_the_persisted_session_id() {
     };
 
     let evicted = svc
-        .evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
+        .evict_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
         .await;
 
     assert!(evicted, "an ACP terminal error must evict the task");
@@ -9660,7 +9666,7 @@ async fn other_terminal_errors_keep_the_session_id_for_replay() {
             output_tokens: None,
             delegate_usage: Vec::new(),
         };
-        svc.evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
+        svc.evict_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
             .await;
 
         assert_eq!(
@@ -9694,7 +9700,7 @@ async fn a_clean_finish_leaves_the_session_id_alone() {
     };
 
     let evicted = svc
-        .evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
+        .evict_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
         .await;
 
     assert!(!evicted, "a clean finish must not evict");
