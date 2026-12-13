@@ -61,6 +61,9 @@ test-support = []
 
 [dev-dependencies]
 dream-engine-mcp = { workspace = true, features = ["test-utils"] }
+# Only to produce a genuine timeout `reqwest::Error` in the provider-error
+# classifier tests; reqwest exposes no constructor for one.
+reqwest.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true

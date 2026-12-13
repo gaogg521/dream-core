@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
@@ -57,6 +57,15 @@ pub struct AcpSkillManager {
     /// User skill state source. When absent, discovery falls back to legacy
     /// path-based listing for unit tests that do not stand up a database.
     skill_repo: Option<Arc<dyn ISkillRepository>>,
+    /// Skills already reported as missing, so the warning is raised once per
+    /// skill instead of once per session load.
+    ///
+    /// A selected-but-missing skill is a standing condition — the catalog row
+    /// outlives the directory it points at — and resolving session skills runs
+    /// on every chat. Without this, one stale row writes a warning for the rest
+    /// of the process's life, every turn, and a handful of them is the single
+    /// largest source of lines in the log.
+    reported_missing_skills: RwLock<HashSet<String>>,
 }
 
 impl AcpSkillManager {
@@ -66,6 +75,7 @@ impl AcpSkillManager {
             discovered: RwLock::new(false),
             paths,
             skill_repo: None,
+            reported_missing_skills: RwLock::new(HashSet::new()),
         })
     }
 
@@ -78,6 +88,7 @@ impl AcpSkillManager {
             discovered: RwLock::new(false),
             paths,
             skill_repo: Some(skill_repo),
+            reported_missing_skills: RwLock::new(HashSet::new()),
         })
     }
 

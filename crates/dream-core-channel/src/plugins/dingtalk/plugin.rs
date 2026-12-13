@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use tokio::sync::{mpsc, watch};
@@ -24,6 +24,9 @@ use super::types::{
 
 /// Maximum reconnect attempts before giving up.
 const MAX_RECONNECT_ATTEMPTS: u32 = 10;
+/// How long a connection must last before its close counts as the end of a
+/// healthy session rather than a server refusing to hold one.
+const MIN_PRODUCTIVE_CONNECTION: Duration = Duration::from_secs(30);
 
 /// Maximum backoff delay between reconnection attempts.
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
@@ -444,7 +447,7 @@ async fn ws_stream_loop(
                 consecutive_errors += 1;
                 warn!(error = %e, consecutive_errors, "DingTalk stream registration failed");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
-                    error!("DingTalk max reconnect attempts reached");
+                    error!("DingTalk max reconnect attempts reached, stopping stream loop");
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -459,10 +462,41 @@ async fn ws_stream_loop(
 
         info!(url = %ws_url, "Connecting to DingTalk WebSocket Stream");
 
+        let connected_at = Instant::now();
         match connect_and_listen(&ws_url, &message_tx, &confirm_tx, &mut shutdown_rx).await {
-            Ok(()) => {
+            Ok(ListenOutcome::ShutdownRequested) => {
                 debug!("DingTalk WS connection closed cleanly");
                 break;
+            }
+            Ok(ListenOutcome::PeerClosed) => {
+                let lived = connected_at.elapsed();
+                // A ticket that expires after hours of service is the normal end of a
+                // healthy connection, so re-register at once and forget the error count.
+                // A socket closed the moment it opened is a different thing wearing the
+                // same frame: let those accumulate so the attempt cap still bounds a
+                // server that will not keep a connection, instead of spinning forever.
+                if lived >= MIN_PRODUCTIVE_CONNECTION {
+                    debug!(
+                        lived_secs = lived.as_secs(),
+                        "DingTalk WS closed by peer; re-registering"
+                    );
+                    consecutive_errors = 0;
+                    continue;
+                }
+                consecutive_errors += 1;
+                warn!(
+                    lived_ms = lived.as_millis() as u64,
+                    consecutive_errors, "DingTalk WS closed by peer immediately after connecting"
+                );
+                if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
+                    error!("DingTalk max reconnect attempts reached, stopping stream loop");
+                    break;
+                }
+                let delay = backoff_delay(consecutive_errors);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown_rx.changed() => break,
+                }
             }
             Err(e) => {
                 consecutive_errors += 1;
@@ -472,7 +506,7 @@ async fn ws_stream_loop(
                     "DingTalk WS connection error"
                 );
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
-                    error!("DingTalk max reconnect attempts reached");
+                    error!("DingTalk max reconnect attempts reached, stopping stream loop");
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -515,12 +549,29 @@ fn build_ws_tls_connector() -> Result<tokio_tungstenite::Connector, ChannelError
 }
 
 /// Connect to the WebSocket and listen for frames until disconnected.
+/// Why a listen loop stopped, for a caller that must reconnect after one and
+/// exit after the other.
+///
+/// The two used to be the same `Ok(())`, and the caller read both as "we are
+/// done": a DingTalk Stream endpoint hands out a ticket with a lifetime and
+/// closes the socket when it expires, so the ordinary end of a healthy
+/// connection permanently stopped the plugin until something restarted the
+/// process. That is why a connection meant to stay up registered dozens of
+/// times over a few days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenOutcome {
+    /// The peer closed the socket. Expected; re-register and carry on.
+    PeerClosed,
+    /// Our own shutdown signal fired. Stop.
+    ShutdownRequested,
+}
+
 async fn connect_and_listen(
     ws_url: &str,
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: &mpsc::Sender<(String, String)>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<(), ChannelError> {
+) -> Result<ListenOutcome, ChannelError> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::connect_async_tls_with_config;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -558,7 +609,7 @@ async fn connect_and_listen(
                     }
                     Some(Ok(WsMessage::Close(_))) => {
                         debug!("DingTalk WS received close frame");
-                        return Ok(());
+                        return Ok(ListenOutcome::PeerClosed);
                     }
                     Some(Err(e)) => {
                         return Err(ChannelError::ConnectionFailed(
@@ -575,7 +626,7 @@ async fn connect_and_listen(
             }
             _ = shutdown_rx.changed() => {
                 debug!("DingTalk WS shutdown during listen");
-                return Ok(());
+                return Ok(ListenOutcome::ShutdownRequested);
             }
         }
     }

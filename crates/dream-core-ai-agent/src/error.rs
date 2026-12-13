@@ -116,9 +116,24 @@ impl AgentError {
             | Self::WorkspacePathRuntimeUnavailable(message)
             | Self::Internal(message) => message.clone(),
             Self::RateLimited => "Rate limited".to_owned(),
-            Self::ProviderNotFound(_) | Self::AgentCliNotInstalled(..) => self.to_string(),
+            Self::ProviderNotFound(provider_id) => provider_not_found_message(provider_id),
+            Self::AgentCliNotInstalled(..) => self.to_string(),
             Self::Acp(err) => err.to_string(),
         }
+    }
+}
+
+/// User-facing sentence for a provider lookup that came back empty.
+///
+/// A blank id is a different fault from a missing one and needs a different
+/// sentence: nothing was ever bound, so there is no "it was removed" to report
+/// and no id worth quoting. Rendering it through the same template produced
+/// `Provider '' not found`, which names neither the problem nor a next step.
+pub(crate) fn provider_not_found_message(provider_id: &str) -> String {
+    if provider_id.trim().is_empty() {
+        "This conversation has no model provider selected. Pick a model for it in settings.".to_owned()
+    } else {
+        format!("Provider '{provider_id}' not found")
     }
 }
 
@@ -130,5 +145,20 @@ mod tests {
     fn provider_not_found_public_message_includes_the_id_in_a_full_sentence() {
         let err = AgentError::provider_not_found("ff9e8905");
         assert_eq!(err.public_message(), "Provider 'ff9e8905' not found");
+    }
+
+    #[test]
+    fn a_blank_provider_id_reports_an_unset_binding_rather_than_quoting_nothing() {
+        // A conversation whose stored binding is `""` used to fail
+        // `/runtime/ensure` with `Provider '' not found`, which reads as a
+        // product fault and offers the user nothing to act on.
+        for blank in ["", "   "] {
+            let message = AgentError::provider_not_found(blank).public_message();
+            assert!(
+                message.contains("no model provider selected"),
+                "expected an unset-binding message, got: {message}"
+            );
+            assert!(!message.contains("''"), "must not quote an empty id: {message}");
+        }
     }
 }

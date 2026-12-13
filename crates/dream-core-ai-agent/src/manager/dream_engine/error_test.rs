@@ -245,3 +245,62 @@ fn a_real_permission_denial_still_carries_its_upstream_text() {
         "non-suppressed codes must keep their detail"
     );
 }
+
+/// Produce a real `reqwest::Error` whose `is_timeout()` is true.
+///
+/// reqwest has no public constructor for one, and the distinction this fixture
+/// exists to prove — read timeout vs. unreachable host — is exactly the thing a
+/// hand-rolled stand-in would assume rather than demonstrate. The listener
+/// accepts the connection and then never answers, so the client's read timeout
+/// is the only thing that can end the request.
+async fn read_timeout_error() -> reqwest::Error {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        // Hold every accepted socket open and silent for the life of the test.
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .read_timeout(std::time::Duration::from_millis(100))
+        .build()
+        .expect("client");
+    let error = client
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .expect_err("a silent server must not produce a response");
+    assert!(error.is_timeout(), "fixture must yield a timeout, got {error}");
+    error
+}
+
+#[tokio::test]
+async fn provider_read_timeout_is_a_timeout_not_a_wrong_base_url() {
+    let error = DreamEngineAgentError::Provider(ProviderError::Http(read_timeout_error().await));
+    let send_error = engine_error_to_send_error(&error);
+
+    assert_eq!(send_error.code(), Some(AgentErrorCode::UserLlmProviderTimeout));
+    assert_eq!(send_error.stream_error().retryable, Some(true));
+    // The user is not sent to edit a base_url that the timeout says nothing about.
+    let resolution = send_error.stream_error().resolution.expect("a resolution");
+    assert_eq!(resolution.kind, AgentErrorResolutionKind::Retry);
+    assert_eq!(resolution.target, None);
+}
+
+#[tokio::test]
+async fn provider_read_timeout_is_summarised_apart_from_an_unreachable_host() {
+    let timed_out = DreamEngineAgentError::Provider(ProviderError::Http(read_timeout_error().await));
+    assert_eq!(
+        engine_runtime_error_summary(&timed_out).provider_error_class,
+        Some("timeout")
+    );
+
+    let unreachable = DreamEngineAgentError::Provider(ProviderError::Connection("connect failed".into()));
+    assert_eq!(
+        engine_runtime_error_summary(&unreachable).provider_error_class,
+        Some("network")
+    );
+}

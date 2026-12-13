@@ -117,6 +117,12 @@ pub(super) async fn build(
     }
 
     let provider_id = &model.provider_id;
+    // A blank binding is not a lookup that can succeed: `find_by_id` would run a
+    // query guaranteed to match nothing and then report the empty id back as the
+    // provider that is missing. Fail on the real condition instead.
+    if provider_id.trim().is_empty() {
+        return Err(AgentError::provider_not_found(String::new()));
+    }
     let row = deps
         .provider_repo
         .find_by_id(&ctx.user_id, provider_id)

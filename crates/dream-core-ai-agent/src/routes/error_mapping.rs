@@ -22,7 +22,7 @@ pub(crate) fn agent_error_to_api_error(err: AgentError) -> ApiError {
         AgentError::ProviderNotFound(provider_id) => ApiError::coded(
             StatusCode::BAD_REQUEST,
             "PROVIDER_NOT_FOUND",
-            format!("Provider '{provider_id}' not found"),
+            crate::error::provider_not_found_message(&provider_id),
             Some(serde_json::json!({ "provider_id": provider_id })),
         ),
         // Same stable code the streaming path emits (`UserAgentNotInstalled`),

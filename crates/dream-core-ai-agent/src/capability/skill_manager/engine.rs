@@ -40,8 +40,12 @@ impl AcpSkillManager {
                 {
                     // Imported skills are automatically selected for ordinary chats.
                     // A stale catalog row must not make every new chat unusable.
-                    tracing::warn!(skill = %item.name, source = ?item.source,
-                        "Skipping missing optional session skill; re-import or remove its catalog entry");
+                    //
+                    // The warning names a one-off action ("re-import or remove"), so it
+                    // is worth exactly one line per skill: the condition cannot clear
+                    // itself, and this runs on every chat, so repeating it says nothing
+                    // new while burying everything else in the log.
+                    self.report_missing_session_skill(&item.name, item.source).await;
                     continue;
                 }
                 Err(error) => {
@@ -64,6 +68,22 @@ impl AcpSkillManager {
         }
         skills.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(skills)
+    }
+
+    /// Warn the first time a selected skill's manifest is missing, then stay quiet.
+    async fn report_missing_session_skill(&self, name: &str, source: SkillSource) {
+        if self.reported_missing_skills.read().await.contains(name) {
+            tracing::debug!(skill = %name, source = ?source, "Skipping missing optional session skill (already reported)");
+            return;
+        }
+        // Re-check under the write lock: two chats resolving at once both pass the
+        // read above, and the point of this is that the line appears exactly once.
+        if !self.reported_missing_skills.write().await.insert(name.to_owned()) {
+            tracing::debug!(skill = %name, source = ?source, "Skipping missing optional session skill (already reported)");
+            return;
+        }
+        tracing::warn!(skill = %name, source = ?source,
+            "Skipping missing optional session skill; re-import or remove its catalog entry");
     }
 }
 

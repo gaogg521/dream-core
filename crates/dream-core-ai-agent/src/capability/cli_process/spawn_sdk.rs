@@ -75,7 +75,11 @@ impl CliAgentProcess {
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
-                    warn!(pid, stderr = trimmed, "CLI process stderr");
+                    if stderr_is_progress(trimmed) {
+                        debug!(pid, stderr = trimmed, "CLI process stderr");
+                    } else {
+                        warn!(pid, stderr = trimmed, "CLI process stderr");
+                    }
                 }
                 let mut buf = stderr_buf_clone.lock().await;
                 buf.push_str(&line);
@@ -123,6 +127,38 @@ impl CliAgentProcess {
             config.cwd.as_deref().unwrap_or("<inherit>")
         )
     }
+}
+
+/// Whether a stderr line is the CLI's own progress tracing rather than a fault.
+///
+/// Agent CLIs narrate phase timings on stderr because stdout carries the
+/// protocol, so "wrote to stderr" says nothing about severity. Logging every
+/// line at `warn` turned ordinary startup tracing into entries a user reads as
+/// the product reporting errors at itself.
+///
+/// The test is the CLI's structured progress prefix — `[scope/step]` in lower
+/// kebab-case, as in `[session/create] … phase=validate-cwd durationMs=1` — and
+/// nothing else. Real faults are shaped differently (`2026-06-05 03:27:44
+/// [ERROR] agent.conversation_loop: …`, bare stack traces, provider JSON), so
+/// they keep their `warn` and stay visible. Anything unrecognised stays `warn`
+/// too: the cost of a stray warning is far below the cost of a swallowed error.
+fn stderr_is_progress(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('[') else {
+        return false;
+    };
+    let Some((tag, _)) = rest.split_once(']') else {
+        return false;
+    };
+    let Some((scope, step)) = tag.split_once('/') else {
+        return false;
+    };
+    let is_tag_word = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    };
+    is_tag_word(scope) && is_tag_word(step)
 }
 
 #[cfg(test)]
@@ -260,5 +296,42 @@ printf '%s\n' \
         assert!(stdio_again.is_none(), "Second take_stdio should return None");
 
         proc.kill(Duration::from_millis(100)).await.unwrap();
+    }
+
+    #[test]
+    fn structured_phase_tracing_is_not_logged_as_a_warning() {
+        // Verbatim lines from a real session; all four were logged as WARN and
+        // counted by the user as the product erroring.
+        for line in [
+            "[session/create] sessionId=31ee5c80-0000-4000-8000-000000000000 phase=validate-cwd durationMs=1 totalMs=1",
+            "[session/create] phase=settings durationMs=12 totalMs=13",
+            "[session/query] resume=none apiType=native baseUrl=native",
+            "[session/query] phase=prepare-query durationMs=28 totalMs=41",
+        ] {
+            assert!(stderr_is_progress(line), "expected progress, got a warning for: {line}");
+        }
+    }
+
+    #[test]
+    fn real_faults_keep_their_warning() {
+        for line in [
+            "2026-06-05 03:27:44 [ERROR] agent.conversation_loop: Non-retryable client error: Error code: 402",
+            "2026-06-05 03:27:44 [INFO] agent.chat_completion_helpers: Streaming failed before delivery",
+            "[ERROR] something broke",
+            "[warn] bare level tag",
+            "Error: connection reset by peer",
+            "    at Object.<anonymous> (/app/index.js:1:1)",
+            "\u{1f4a1} xiaomi reported that billing, credits, or account entitlement is exhausted",
+            "",
+            "[]",
+            "[/]",
+            "[session/] missing step",
+            "[Session/Create] phase=x",
+        ] {
+            assert!(
+                !stderr_is_progress(line),
+                "expected a warning, got progress for: {line}"
+            );
+        }
     }
 }

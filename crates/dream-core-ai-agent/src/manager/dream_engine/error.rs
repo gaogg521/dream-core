@@ -66,6 +66,9 @@ pub(super) fn engine_runtime_error_summary(error: &DreamEngineAgentError) -> Dre
             http_status: Some(*status),
             ..DreamEngineRuntimeErrorSummary::new("provider", Some("http_status"))
         },
+        DreamEngineAgentError::Provider(ProviderError::Http(error)) if error.is_timeout() => {
+            DreamEngineRuntimeErrorSummary::new("provider", Some("timeout"))
+        }
         DreamEngineAgentError::Provider(ProviderError::Connection(_) | ProviderError::Http(_)) => {
             DreamEngineRuntimeErrorSummary::new("provider", Some("network"))
         }
@@ -118,6 +121,21 @@ fn dream_engine_provider_error_to_send_error(error: &ProviderError, detail: Stri
             detail,
             false,
             AgentErrorResolutionKind::ReduceContext,
+            None,
+        ),
+        // A request that timed out is not the same failure as one that never
+        // reached the host, and the two need opposite answers. "Could not be
+        // reached" plus `provider_settings` tells the user their base_url is
+        // wrong; when the provider is in fact reachable and merely slow or
+        // stalled mid-stream, that sends them to edit a setting that was
+        // correct all along while the real condition — a request the transport
+        // gave up on after its read timeout — goes unnamed.
+        ProviderError::Http(error) if error.is_timeout() => provider_send_error(
+            "The model provider did not respond in time",
+            AgentErrorCode::UserLlmProviderTimeout,
+            detail,
+            true,
+            AgentErrorResolutionKind::Retry,
             None,
         ),
         ProviderError::Connection(_) | ProviderError::Http(_) => provider_send_error(
