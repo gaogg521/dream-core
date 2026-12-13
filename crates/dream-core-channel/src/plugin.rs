@@ -1,4 +1,5 @@
 use crate::error::ChannelError;
+use crate::plugin_fault::PluginFaultReporter;
 use crate::types::{BotInfo, PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage, UnifiedOutgoingMessage};
 
 /// Callback channels for a channel plugin.
@@ -15,6 +16,24 @@ pub struct PluginCallbacks {
     pub message_tx: tokio::sync::mpsc::Sender<UnifiedIncomingMessage>,
     /// Sender for tool confirmation callbacks (callId, value).
     pub confirm_tx: tokio::sync::mpsc::Sender<(String, String)>,
+    /// Reporter the plugin hands to its background task so a loop that has
+    /// given up reconnecting can flip the plugin out of `Running`.
+    pub fault: PluginFaultReporter,
+}
+
+impl PluginCallbacks {
+    /// Callbacks with no fault listener, for plugins created outside the
+    /// manager (credential tests, unit tests).
+    pub fn new(
+        message_tx: tokio::sync::mpsc::Sender<UnifiedIncomingMessage>,
+        confirm_tx: tokio::sync::mpsc::Sender<(String, String)>,
+    ) -> Self {
+        Self {
+            message_tx,
+            confirm_tx,
+            fault: PluginFaultReporter::detached(),
+        }
+    }
 }
 
 /// Abstraction over a platform-specific channel plugin.
@@ -194,7 +213,7 @@ mod tests {
     fn make_test_callbacks() -> PluginCallbacks {
         let (message_tx, _message_rx) = mpsc::channel(16);
         let (confirm_tx, _confirm_rx) = mpsc::channel(16);
-        PluginCallbacks { message_tx, confirm_tx }
+        PluginCallbacks::new(message_tx, confirm_tx)
     }
 
     fn make_test_outgoing() -> UnifiedOutgoingMessage {

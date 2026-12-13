@@ -9,6 +9,8 @@ use tracing::{debug, error, info, warn};
 use crate::constants::DINGTALK_MESSAGE_LIMIT;
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
+use crate::plugin_fault::PluginFaultReporter;
+use crate::reconnect::{ListenOutcome, connection_was_productive};
 use crate::types::{
     ActionCategory, ActionContext, BotInfo, MessageContentType, PluginConfig, PluginStatus, PluginType, UnifiedAction,
     UnifiedIncomingMessage, UnifiedMessageContent, UnifiedOutgoingMessage, UnifiedUser,
@@ -24,9 +26,6 @@ use super::types::{
 
 /// Maximum reconnect attempts before giving up.
 const MAX_RECONNECT_ATTEMPTS: u32 = 10;
-/// How long a connection must last before its close counts as the end of a
-/// healthy session rather than a server refusing to hold one.
-const MIN_PRODUCTIVE_CONNECTION: Duration = Duration::from_secs(30);
 
 /// Maximum backoff delay between reconnection attempts.
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
@@ -41,6 +40,7 @@ const AI_CARD_TEMPLATE_ID: &str = "382e4302-551d-4880-bf29-a30acfab2e71.schema";
 /// with fallback to session webhook or Open API.
 pub struct DingtalkPlugin {
     status: PluginStatus,
+    fault: PluginFaultReporter,
     bot_info: Option<BotInfo>,
     last_error: Option<String>,
     api: Option<Arc<DingtalkApi>>,
@@ -52,6 +52,7 @@ impl Default for DingtalkPlugin {
     fn default() -> Self {
         Self {
             status: PluginStatus::Created,
+            fault: PluginFaultReporter::detached(),
             bot_info: None,
             last_error: None,
             api: None,
@@ -132,11 +133,13 @@ impl ChannelPlugin for DingtalkPlugin {
 
         // Spawn the WebSocket Stream connection loop
         let api_clone = Arc::clone(self.api.as_ref().expect("api just set"));
+        self.fault = callbacks.fault.clone();
         self.ws_handle = Some(tokio::spawn(ws_stream_loop(
             api_clone,
             callbacks.message_tx,
             callbacks.confirm_tx,
             shutdown_rx,
+            callbacks.fault,
         )));
 
         self.status = PluginStatus::Ready;
@@ -262,7 +265,7 @@ impl ChannelPlugin for DingtalkPlugin {
     }
 
     fn status(&self) -> PluginStatus {
-        self.status
+        self.fault.apply(self.status)
     }
 
     fn last_error(&self) -> Option<&str> {
@@ -421,12 +424,14 @@ fn generate_guid() -> String {
 /// Background task that maintains a WebSocket Stream connection to DingTalk.
 ///
 /// On disconnect, implements exponential backoff reconnection up to
-/// `MAX_RECONNECT_ATTEMPTS`.
+/// `MAX_RECONNECT_ATTEMPTS`. Giving up is reported through `fault` so the
+/// plugin stops advertising itself as running.
 async fn ws_stream_loop(
     api: Arc<DingtalkApi>,
     message_tx: mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: mpsc::Sender<(String, String)>,
     mut shutdown_rx: watch::Receiver<bool>,
+    fault: PluginFaultReporter,
 ) {
     let mut consecutive_errors: u32 = 0;
 
@@ -448,6 +453,9 @@ async fn ws_stream_loop(
                 warn!(error = %e, consecutive_errors, "DingTalk stream registration failed");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("DingTalk max reconnect attempts reached, stopping stream loop");
+                    fault.report(format!(
+                        "DingTalk stream registration failed {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -475,7 +483,7 @@ async fn ws_stream_loop(
                 // A socket closed the moment it opened is a different thing wearing the
                 // same frame: let those accumulate so the attempt cap still bounds a
                 // server that will not keep a connection, instead of spinning forever.
-                if lived >= MIN_PRODUCTIVE_CONNECTION {
+                if connection_was_productive(lived) {
                     debug!(
                         lived_secs = lived.as_secs(),
                         "DingTalk WS closed by peer; re-registering"
@@ -490,6 +498,9 @@ async fn ws_stream_loop(
                 );
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("DingTalk max reconnect attempts reached, stopping stream loop");
+                    fault.report(format!(
+                        "DingTalk WebSocket closed on connect {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -507,6 +518,9 @@ async fn ws_stream_loop(
                 );
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("DingTalk max reconnect attempts reached, stopping stream loop");
+                    fault.report(format!(
+                        "DingTalk WebSocket connection failed {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -549,23 +563,6 @@ fn build_ws_tls_connector() -> Result<tokio_tungstenite::Connector, ChannelError
 }
 
 /// Connect to the WebSocket and listen for frames until disconnected.
-/// Why a listen loop stopped, for a caller that must reconnect after one and
-/// exit after the other.
-///
-/// The two used to be the same `Ok(())`, and the caller read both as "we are
-/// done": a DingTalk Stream endpoint hands out a ticket with a lifetime and
-/// closes the socket when it expires, so the ordinary end of a healthy
-/// connection permanently stopped the plugin until something restarted the
-/// process. That is why a connection meant to stay up registered dozens of
-/// times over a few days.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ListenOutcome {
-    /// The peer closed the socket. Expected; re-register and carry on.
-    PeerClosed,
-    /// Our own shutdown signal fired. Stop.
-    ShutdownRequested,
-}
-
 async fn connect_and_listen(
     ws_url: &str,
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,

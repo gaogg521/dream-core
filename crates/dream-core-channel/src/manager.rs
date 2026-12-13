@@ -11,6 +11,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
+use crate::plugin_fault::PluginFaultReporter;
 use crate::plugin_state::EncryptedPluginStateStore;
 use crate::types::{PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage};
 
@@ -98,11 +99,8 @@ impl ChannelManager {
         let statuses: Vec<PluginStatusResponse> = rows
             .into_iter()
             .map(|row| {
-                let live_status = self
-                    .plugins
-                    .get(&Self::runtime_key(owner_user_id, &row.id))
-                    .map(|p| p.status().to_string());
-                self.row_to_status_response(&row, live_status)
+                let live_status = self.live_status(owner_user_id, &row.id);
+                row_to_status_response(&row, live_status)
             })
             .collect();
         Ok(statuses)
@@ -171,7 +169,7 @@ impl ChannelManager {
             plugin_id,
             self.encryption_key,
         )));
-        let callbacks = self.callbacks_for_owner(owner_user_id);
+        let callbacks = self.callbacks_for_plugin(owner_user_id, plugin_id);
 
         if let Err(e) = plugin.initialize(config, callbacks).await {
             self.update_plugin_error(owner_user_id, plugin_id, &e.to_string()).await;
@@ -285,10 +283,7 @@ impl ChannelManager {
         // Create throwaway channels for the test
         let (msg_tx, _msg_rx) = mpsc::channel(1);
         let (confirm_tx, _confirm_rx) = mpsc::channel(1);
-        let callbacks = PluginCallbacks {
-            message_tx: msg_tx,
-            confirm_tx,
-        };
+        let callbacks = PluginCallbacks::new(msg_tx, confirm_tx);
 
         plugin.initialize(config, callbacks).await?;
 
@@ -476,22 +471,38 @@ impl ChannelManager {
         ChannelRuntimeKey::new(owner_user_id, plugin_id)
     }
 
-    fn callbacks_for_owner(&self, owner_user_id: &str) -> PluginCallbacks {
+    /// Builds the callbacks for one plugin instance.
+    ///
+    /// Besides the message pump this wires the plugin's fault reporter: when
+    /// its background task gives up reconnecting, the spawned watcher persists
+    /// `error` and broadcasts the new status, so a dead channel stops
+    /// advertising itself as running.
+    fn callbacks_for_plugin(&self, owner_user_id: &str, plugin_id: &str) -> PluginCallbacks {
         let (plugin_msg_tx, mut plugin_msg_rx) = mpsc::channel::<UnifiedIncomingMessage>(64);
         let message_tx = self.message_tx.clone();
-        let owner_user_id = owner_user_id.to_owned();
+        let owner = owner_user_id.to_owned();
         tokio::spawn(async move {
             while let Some(mut msg) = plugin_msg_rx.recv().await {
-                msg.owner_user_id = Some(owner_user_id.clone());
+                msg.owner_user_id = Some(owner.clone());
                 if message_tx.send(msg).await.is_err() {
                     break;
                 }
             }
         });
 
+        let (fault, fault_rx) = PluginFaultReporter::channel();
+        tokio::spawn(watch_plugin_fault(
+            self.repo.clone(),
+            self.broadcaster.clone(),
+            owner_user_id.to_owned(),
+            plugin_id.to_owned(),
+            fault_rx,
+        ));
+
         PluginCallbacks {
             message_tx: plugin_msg_tx,
             confirm_tx: self.confirm_tx.clone(),
+            fault,
         }
     }
 
@@ -539,7 +550,7 @@ impl ChannelManager {
             &row.id,
             self.encryption_key,
         )));
-        let callbacks = self.callbacks_for_owner(owner_user_id);
+        let callbacks = self.callbacks_for_plugin(owner_user_id, &row.id);
 
         plugin.initialize(config, callbacks).await?;
         plugin.start().await?;
@@ -595,48 +606,15 @@ impl ChannelManager {
             }
         };
 
-        let live_status = self
-            .plugins
-            .get(&Self::runtime_key(owner_user_id, plugin_id))
-            .map(|p| p.status().to_string());
-        let status_response = self.row_to_status_response(&row, live_status);
-
-        let payload = PluginStatusChangedPayload {
-            user_id: owner_user_id.to_owned(),
-            plugin_id: plugin_id.to_owned(),
-            status: status_response,
-        };
-        let value = match serde_json::to_value(payload) {
-            Ok(v) => v,
-            Err(e) => {
-                error!(error = %e, "failed to serialize status change payload");
-                return;
-            }
-        };
-        self.broadcaster
-            .broadcast(WebSocketMessage::new("channel.plugin-status-changed", value));
+        let live_status = self.live_status(owner_user_id, plugin_id);
+        broadcast_plugin_status(&*self.broadcaster, owner_user_id, plugin_id, &row, live_status);
     }
 
-    /// Converts a DB row + optional live status to a `PluginStatusResponse`.
-    fn row_to_status_response(&self, row: &ChannelPluginRow, live_status: Option<String>) -> PluginStatusResponse {
-        let is_running = self
-            .plugins
-            .contains_key(&Self::runtime_key(&row.owner_user_id, &row.id));
-        let has_token = !row.config.is_empty();
-        PluginStatusResponse {
-            plugin_id: row.id.clone(),
-            plugin_type: row.r#type.clone(),
-            name: row.name.clone(),
-            enabled: row.enabled,
-            status: live_status.or_else(|| row.status.clone()),
-            last_connected: row.last_connected,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            connected: is_running,
-            has_token,
-            bot_username: None,
-            active_users: 0,
-        }
+    /// The in-memory status of a plugin, if an instance is loaded.
+    fn live_status(&self, owner_user_id: &str, plugin_id: &str) -> Option<PluginStatus> {
+        self.plugins
+            .get(&Self::runtime_key(owner_user_id, plugin_id))
+            .map(|p| p.status())
     }
 
     /// Returns a default display name for a plugin type.
@@ -650,6 +628,112 @@ impl ChannelManager {
             PluginType::Slack => "Slack Bot".into(),
             PluginType::Discord => "Discord Bot".into(),
         }
+    }
+}
+
+/// Converts a DB row + optional live status to a `PluginStatusResponse`.
+///
+/// `connected` follows the live status rather than the mere presence of an
+/// instance: a plugin whose background task has given up is still loaded, but
+/// it is not connected to anything.
+fn row_to_status_response(row: &ChannelPluginRow, live_status: Option<PluginStatus>) -> PluginStatusResponse {
+    let has_token = !row.config.is_empty();
+    PluginStatusResponse {
+        plugin_id: row.id.clone(),
+        plugin_type: row.r#type.clone(),
+        name: row.name.clone(),
+        enabled: row.enabled,
+        status: live_status.map(|s| s.to_string()).or_else(|| row.status.clone()),
+        last_connected: row.last_connected,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        connected: live_status == Some(PluginStatus::Running),
+        has_token,
+        bot_username: None,
+        active_users: 0,
+    }
+}
+
+/// Emits a `channel.plugin-status-changed` event for one plugin.
+fn broadcast_plugin_status(
+    broadcaster: &dyn EventBroadcaster,
+    owner_user_id: &str,
+    plugin_id: &str,
+    row: &ChannelPluginRow,
+    live_status: Option<PluginStatus>,
+) {
+    let payload = PluginStatusChangedPayload {
+        user_id: owner_user_id.to_owned(),
+        plugin_id: plugin_id.to_owned(),
+        status: row_to_status_response(row, live_status),
+    };
+    let value = match serde_json::to_value(payload) {
+        Ok(v) => v,
+        Err(e) => {
+            error!(error = %e, "failed to serialize status change payload");
+            return;
+        }
+    };
+    broadcaster.broadcast(WebSocketMessage::new("channel.plugin-status-changed", value));
+}
+
+/// Waits for a plugin's background task to report that it has given up, then
+/// records the plugin as errored and tells the UI.
+///
+/// Exits when the plugin is dropped (its reporter goes with it) or after the
+/// one fault a plugin run can report. The plugin instance itself is left in
+/// place: outbound sends over the platform's HTTP API may still work, and the
+/// user decides whether to re-enable or reconfigure it.
+async fn watch_plugin_fault(
+    repo: Arc<dyn IChannelRepository>,
+    broadcaster: Arc<dyn EventBroadcaster>,
+    owner_user_id: String,
+    plugin_id: String,
+    mut fault_rx: mpsc::Receiver<String>,
+) {
+    let Some(reason) = fault_rx.recv().await else {
+        return;
+    };
+    warn!(
+        owner_user_id = %owner_user_id,
+        plugin_id = %plugin_id,
+        reason = %reason,
+        "channel plugin gave up reconnecting; recording it as errored"
+    );
+
+    let params = UpdatePluginStatusParams {
+        status: Some(PluginStatus::Error.to_string()),
+        last_connected: None,
+        enabled: None,
+    };
+    if let Err(e) = repo.update_plugin_status(&owner_user_id, &plugin_id, &params).await {
+        error!(
+            owner_user_id = %owner_user_id,
+            plugin_id = %plugin_id,
+            db_error = %e,
+            "failed to persist plugin fault status"
+        );
+    }
+
+    match repo.get_plugin(&owner_user_id, &plugin_id).await {
+        Ok(Some(row)) => broadcast_plugin_status(
+            &*broadcaster,
+            &owner_user_id,
+            &plugin_id,
+            &row,
+            Some(PluginStatus::Error),
+        ),
+        Ok(None) => debug!(
+            owner_user_id = %owner_user_id,
+            plugin_id = %plugin_id,
+            "plugin row gone before its fault could be broadcast"
+        ),
+        Err(e) => warn!(
+            owner_user_id = %owner_user_id,
+            plugin_id = %plugin_id,
+            error = %e,
+            "failed to read plugin for fault broadcast"
+        ),
     }
 }
 
@@ -689,6 +773,7 @@ mod tests {
     use dream_core_db::{DbError, IChannelRepository, UpdatePluginStatusParams};
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     // ── Mock EventBroadcaster ──────────────────────────────────────────
 
@@ -888,6 +973,22 @@ mod tests {
 
     // ── Mock ChannelPlugin ─────────────────────────────────────────────
 
+    /// Hands the reporter a plugin received back to the test, so a test can
+    /// fire a terminal fault the way a dead background task would.
+    #[derive(Clone, Default)]
+    struct FaultSlot(Arc<Mutex<Option<PluginFaultReporter>>>);
+
+    impl FaultSlot {
+        fn report(&self, reason: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("plugin was initialized")
+                .report(reason);
+        }
+    }
+
     struct MockPlugin {
         status: PluginStatus,
         plugin_type: PluginType,
@@ -895,6 +996,8 @@ mod tests {
         last_error: Option<String>,
         should_fail_init: bool,
         should_fail_start: bool,
+        fault: PluginFaultReporter,
+        fault_slot: Option<FaultSlot>,
     }
 
     impl MockPlugin {
@@ -906,6 +1009,15 @@ mod tests {
                 last_error: None,
                 should_fail_init: false,
                 should_fail_start: false,
+                fault: PluginFaultReporter::detached(),
+                fault_slot: None,
+            }
+        }
+
+        fn reporting_to(plugin_type: PluginType, slot: FaultSlot) -> Self {
+            Self {
+                fault_slot: Some(slot),
+                ..Self::new(plugin_type)
             }
         }
 
@@ -926,11 +1038,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ChannelPlugin for MockPlugin {
-        async fn initialize(&mut self, _config: PluginConfig, _callbacks: PluginCallbacks) -> Result<(), ChannelError> {
+        async fn initialize(&mut self, _config: PluginConfig, callbacks: PluginCallbacks) -> Result<(), ChannelError> {
             if self.should_fail_init {
                 self.status = PluginStatus::Error;
                 self.last_error = Some("Init failed".into());
                 return Err(ChannelError::ConnectionFailed("Init failed".into()));
+            }
+            self.fault = callbacks.fault.clone();
+            if let Some(slot) = &self.fault_slot {
+                *slot.0.lock().unwrap() = Some(callbacks.fault);
             }
             self.status = PluginStatus::Initializing;
             self.bot_info = Some(BotInfo {
@@ -985,7 +1101,7 @@ mod tests {
         }
 
         fn status(&self) -> PluginStatus {
-            self.status
+            self.fault.apply(self.status)
         }
 
         fn last_error(&self) -> Option<&str> {
@@ -1036,6 +1152,10 @@ mod tests {
 
     fn make_factory() -> PluginFactory {
         Box::new(|pt| Some(Box::new(MockPlugin::new(pt))))
+    }
+
+    fn make_fault_reporting_factory(slot: FaultSlot) -> PluginFactory {
+        Box::new(move |pt| Some(Box::new(MockPlugin::reporting_to(pt, slot.clone()))))
     }
 
     fn make_failing_init_factory() -> PluginFactory {
@@ -1122,6 +1242,100 @@ mod tests {
         assert_eq!(statuses.len(), 1);
         // Live status (running) should override DB status (stopped)
         assert_eq!(statuses[0].status.as_deref(), Some("running"));
+    }
+
+    /// Waits for the stored status of a plugin to reach `want`, or gives up.
+    ///
+    /// The fault watcher runs as its own task, so the test cannot observe its
+    /// write synchronously.
+    async fn await_stored_status(repo: &MockRepo, plugin_id: &str, want: &str) -> bool {
+        for _ in 0..200 {
+            let reached = repo
+                .get_plugins()
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .and_then(|p| p.status.clone())
+                .is_some_and(|status| status == want);
+            if reached {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_plugin_whose_task_gave_up_stops_reporting_itself_as_running() {
+        let (mgr, repo, bc) = make_manager();
+        let slot = FaultSlot::default();
+        let factory = make_fault_reporting_factory(slot.clone());
+
+        mgr.enable_plugin(OWNER_ID, "telegram", &make_test_config(), &factory)
+            .await
+            .unwrap();
+        let before = mgr.get_plugin_status(OWNER_ID).await.unwrap();
+        assert_eq!(before[0].status.as_deref(), Some("running"));
+        assert!(before[0].connected);
+        assert!(mgr.is_plugin_running(OWNER_ID, "telegram"));
+        bc.take_events();
+
+        // The background task exhausts its reconnect attempts and returns.
+        slot.report("Telegram getUpdates failed 10 times in a row");
+
+        assert!(
+            await_stored_status(&repo, "telegram", "error").await,
+            "the fault should have been persisted"
+        );
+        let after = mgr.get_plugin_status(OWNER_ID).await.unwrap();
+        assert_eq!(after[0].status.as_deref(), Some("error"));
+        assert!(
+            !after[0].connected,
+            "a plugin with no live connection must not read as connected"
+        );
+        assert!(!mgr.is_plugin_running(OWNER_ID, "telegram"));
+    }
+
+    #[tokio::test]
+    async fn giving_up_broadcasts_the_new_status() {
+        let (mgr, repo, bc) = make_manager();
+        let slot = FaultSlot::default();
+        let factory = make_fault_reporting_factory(slot.clone());
+
+        mgr.enable_plugin(OWNER_ID, "telegram", &make_test_config(), &factory)
+            .await
+            .unwrap();
+        bc.take_events();
+
+        slot.report("Telegram getUpdates failed 10 times in a row");
+        assert!(await_stored_status(&repo, "telegram", "error").await);
+
+        let events = bc.take_events();
+        let event = events
+            .iter()
+            .find(|e| e.name == "channel.plugin-status-changed")
+            .expect("the UI must be told the plugin died");
+        assert_eq!(event.data["plugin_id"], "telegram");
+        assert_eq!(event.data["status"]["status"], "error");
+        assert_eq!(event.data["status"]["connected"], false);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_faulted_plugin_still_reads_as_stopped() {
+        let (mgr, repo, _bc) = make_manager();
+        let slot = FaultSlot::default();
+        let factory = make_fault_reporting_factory(slot.clone());
+
+        mgr.enable_plugin(OWNER_ID, "telegram", &make_test_config(), &factory)
+            .await
+            .unwrap();
+        slot.report("Telegram getUpdates failed 10 times in a row");
+        assert!(await_stored_status(&repo, "telegram", "error").await);
+
+        mgr.disable_plugin(OWNER_ID, "telegram").await.unwrap();
+
+        let statuses = mgr.get_plugin_status(OWNER_ID).await.unwrap();
+        assert_eq!(statuses[0].status.as_deref(), Some("stopped"));
+        assert!(!statuses[0].connected);
     }
 
     // ── enable_plugin ──────────────────────────────────────────────────

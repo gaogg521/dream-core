@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 use crate::constants::{TELEGRAM_MAX_RECONNECT_ATTEMPTS, TELEGRAM_MAX_RECONNECT_DELAY, TELEGRAM_MESSAGE_LIMIT};
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
+use crate::plugin_fault::PluginFaultReporter;
 use crate::types::{
     ActionButton, ActionCategory, ActionContext, BotInfo, MessageContentType, ParseMode, PluginConfig, PluginStatus,
     PluginType, UnifiedAction, UnifiedAttachment, UnifiedIncomingMessage, UnifiedMessageContent,
@@ -29,6 +30,7 @@ const POLL_TIMEOUT: u32 = 25;
 /// Telegram Bot API.
 pub struct TelegramPlugin {
     status: PluginStatus,
+    fault: PluginFaultReporter,
     bot_info: Option<BotInfo>,
     last_error: Option<String>,
     api: Option<Arc<TelegramApi>>,
@@ -41,6 +43,7 @@ impl Default for TelegramPlugin {
     fn default() -> Self {
         Self {
             status: PluginStatus::Created,
+            fault: PluginFaultReporter::detached(),
             bot_info: None,
             last_error: None,
             api: None,
@@ -129,11 +132,13 @@ impl ChannelPlugin for TelegramPlugin {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         self.shutdown_tx = Some(shutdown_tx);
+        self.fault = callbacks.fault.clone();
         self.poll_handle = Some(tokio::spawn(poll_loop(
             api,
             callbacks.message_tx,
             callbacks.confirm_tx,
             shutdown_rx,
+            callbacks.fault,
         )));
 
         self.status = PluginStatus::Running;
@@ -245,7 +250,7 @@ impl ChannelPlugin for TelegramPlugin {
     }
 
     fn status(&self) -> PluginStatus {
-        self.status
+        self.fault.apply(self.status)
     }
 
     fn last_error(&self) -> Option<&str> {
@@ -260,12 +265,14 @@ impl ChannelPlugin for TelegramPlugin {
 /// Background task that continuously polls Telegram for updates.
 ///
 /// Implements exponential backoff on errors, up to
-/// `TELEGRAM_MAX_RECONNECT_ATTEMPTS` consecutive failures.
+/// `TELEGRAM_MAX_RECONNECT_ATTEMPTS` consecutive failures. Giving up is
+/// reported through `fault` so the plugin stops advertising itself as running.
 async fn poll_loop(
     api: Arc<TelegramApi>,
     message_tx: mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: mpsc::Sender<(String, String)>,
     mut shutdown_rx: watch::Receiver<bool>,
+    fault: PluginFaultReporter,
 ) {
     let mut offset: Option<i64> = None;
     let mut consecutive_errors: u32 = 0;
@@ -302,6 +309,9 @@ async fn poll_loop(
 
                 if consecutive_errors >= TELEGRAM_MAX_RECONNECT_ATTEMPTS {
                     error!("Telegram max reconnect attempts reached, stopping poll loop");
+                    fault.report(format!(
+                        "Telegram getUpdates failed {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
 

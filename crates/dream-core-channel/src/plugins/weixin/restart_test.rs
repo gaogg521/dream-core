@@ -80,7 +80,7 @@ async fn receives_then_reopens_database_and_sends_without_new_incoming_message()
     let mut first = WeixinPlugin::new();
     first.set_state_store(store.clone());
     first
-        .initialize(config.clone(), PluginCallbacks { message_tx, confirm_tx })
+        .initialize(config.clone(), PluginCallbacks::new(message_tx, confirm_tx))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), messages.recv())
@@ -129,7 +129,7 @@ async fn receives_then_reopens_database_and_sends_without_new_incoming_message()
     second.set_state_store(store.clone());
     let restart_boundary = requests.lock().await.len();
     second
-        .initialize(config, PluginCallbacks { message_tx, confirm_tx })
+        .initialize(config, PluginCallbacks::new(message_tx, confirm_tx))
         .await
         .unwrap();
     let message: UnifiedOutgoingMessage =

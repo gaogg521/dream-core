@@ -10,6 +10,8 @@ use tracing::{debug, error, info, warn};
 use crate::constants::{LARK_EVENT_DEDUP_TTL, LARK_MESSAGE_LIMIT};
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
+use crate::plugin_fault::PluginFaultReporter;
+use crate::reconnect::{ListenOutcome, connection_was_productive};
 use crate::types::{
     ActionCategory, ActionContext, BotInfo, MessageContentType, PluginConfig, PluginStatus, PluginType, UnifiedAction,
     UnifiedAttachment, UnifiedIncomingMessage, UnifiedMessageContent, UnifiedOutgoingMessage, UnifiedUser,
@@ -38,6 +40,7 @@ const DEDUP_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// interactive cards (Lark only supports editing card messages).
 pub struct LarkPlugin {
     status: PluginStatus,
+    fault: PluginFaultReporter,
     bot_info: Option<BotInfo>,
     last_error: Option<String>,
     api: Option<Arc<LarkApi>>,
@@ -53,6 +56,7 @@ impl Default for LarkPlugin {
     fn default() -> Self {
         Self {
             status: PluginStatus::Created,
+            fault: PluginFaultReporter::detached(),
             bot_info: None,
             last_error: None,
             api: None,
@@ -149,12 +153,14 @@ impl ChannelPlugin for LarkPlugin {
         // Spawn the WebSocket connection loop
         let api_clone = Arc::clone(self.api.as_ref().expect("api set in initialize"));
         let dedup_cache = Arc::clone(&self.dedup_cache);
+        self.fault = callbacks.fault.clone();
         self.ws_handle = Some(tokio::spawn(ws_loop(
             api_clone,
             callbacks.message_tx,
             callbacks.confirm_tx,
             dedup_cache.clone(),
             shutdown_rx,
+            callbacks.fault,
         )));
 
         // Spawn the dedup cache cleanup task
@@ -251,7 +257,7 @@ impl ChannelPlugin for LarkPlugin {
     }
 
     fn status(&self) -> PluginStatus {
-        self.status
+        self.fault.apply(self.status)
     }
 
     fn last_error(&self) -> Option<&str> {
@@ -266,13 +272,15 @@ impl ChannelPlugin for LarkPlugin {
 /// Background task that maintains a WebSocket connection to Lark.
 ///
 /// On disconnect, implements exponential backoff reconnection up to
-/// `MAX_RECONNECT_ATTEMPTS`.
+/// `MAX_RECONNECT_ATTEMPTS`. Giving up is reported through `fault` so the
+/// plugin stops advertising itself as running.
 async fn ws_loop(
     api: Arc<LarkApi>,
     message_tx: mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: mpsc::Sender<(String, String)>,
     dedup_cache: Arc<Mutex<HashMap<String, Instant>>>,
     mut shutdown_rx: watch::Receiver<bool>,
+    fault: PluginFaultReporter,
 ) {
     let mut consecutive_errors: u32 = 0;
 
@@ -289,6 +297,9 @@ async fn ws_loop(
                 warn!(error = %e, consecutive_errors, "Lark WS endpoint fetch failed");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("Lark max reconnect attempts reached");
+                    fault.report(format!(
+                        "Lark WS endpoint fetch failed {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -309,6 +320,7 @@ async fn ws_loop(
         let service_id = extract_service_id(ws_url);
         debug!(url = %ws_url, service_id, initial_ping_secs, "Connecting to Lark WebSocket");
 
+        let connected_at = Instant::now();
         match connect_and_listen(
             ws_url,
             service_id,
@@ -320,15 +332,46 @@ async fn ws_loop(
         )
         .await
         {
-            Ok(()) => {
+            Ok(ListenOutcome::ShutdownRequested) => {
                 debug!("Lark WS connection closed cleanly");
                 break;
+            }
+            Ok(ListenOutcome::PeerClosed) => {
+                let lived = connected_at.elapsed();
+                if connection_was_productive(lived) {
+                    debug!(
+                        lived_secs = lived.as_secs(),
+                        "Lark WS closed by peer; fetching a fresh endpoint"
+                    );
+                    consecutive_errors = 0;
+                    continue;
+                }
+                consecutive_errors += 1;
+                warn!(
+                    lived_ms = lived.as_millis() as u64,
+                    consecutive_errors, "Lark WS closed by peer immediately after connecting"
+                );
+                if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
+                    error!("Lark max reconnect attempts reached");
+                    fault.report(format!(
+                        "Lark WebSocket closed on connect {consecutive_errors} times in a row"
+                    ));
+                    break;
+                }
+                let delay = backoff_delay(consecutive_errors);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown_rx.changed() => break,
+                }
             }
             Err(e) => {
                 consecutive_errors += 1;
                 warn!(error = %e, consecutive_errors, "Lark WS connection error");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("Lark max reconnect attempts reached");
+                    fault.report(format!(
+                        "Lark WebSocket connection failed {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -352,7 +395,7 @@ async fn connect_and_listen(
     confirm_tx: &mpsc::Sender<(String, String)>,
     dedup_cache: &Arc<Mutex<HashMap<String, Instant>>>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<(), ChannelError> {
+) -> Result<ListenOutcome, ChannelError> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::connect_async_tls_with_config;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -426,7 +469,7 @@ async fn connect_and_listen(
                     }
                     Some(Ok(WsMessage::Close(_))) => {
                         debug!("Lark WS received close frame");
-                        return Ok(());
+                        return Ok(ListenOutcome::PeerClosed);
                     }
                     Some(Err(e)) => {
                         return Err(ChannelError::ConnectionFailed(
@@ -454,7 +497,7 @@ async fn connect_and_listen(
             }
             _ = shutdown_rx.changed() => {
                 debug!("Lark WS shutdown during listen");
-                return Ok(());
+                return Ok(ListenOutcome::ShutdownRequested);
             }
         }
     }

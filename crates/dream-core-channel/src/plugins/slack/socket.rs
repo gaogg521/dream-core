@@ -7,6 +7,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::constants::SLACK_EVENT_DEDUP_TTL;
 use crate::error::ChannelError;
+use crate::plugin_fault::PluginFaultReporter;
+use crate::reconnect::{ListenOutcome, connection_was_productive};
 use crate::types::UnifiedIncomingMessage;
 
 use super::api::SlackApi;
@@ -23,13 +25,16 @@ pub(super) type DedupCache = Arc<Mutex<HashMap<String, Instant>>>;
 
 /// Maintain a Socket Mode connection: open a fresh WSS URL, listen until the
 /// socket closes or Slack requests a reconnect, then retry with exponential
-/// backoff. Exits on shutdown or after `MAX_RECONNECT_ATTEMPTS` failures.
+/// backoff. Exits on shutdown or after `MAX_RECONNECT_ATTEMPTS` failures,
+/// reporting the latter through `fault` so the plugin stops advertising itself
+/// as running.
 pub(super) async fn socket_loop(
     api: Arc<SlackApi>,
     bot_user_id: String,
     message_tx: mpsc::Sender<UnifiedIncomingMessage>,
     dedup_cache: DedupCache,
     mut shutdown_rx: watch::Receiver<bool>,
+    fault: PluginFaultReporter,
 ) {
     let mut consecutive_errors: u32 = 0;
 
@@ -46,6 +51,9 @@ pub(super) async fn socket_loop(
                 warn!(error = %e, consecutive_errors, "Slack apps.connections.open failed");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("Slack max reconnect attempts reached");
+                    fault.report(format!(
+                        "Slack apps.connections.open failed {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -56,16 +64,46 @@ pub(super) async fn socket_loop(
             }
         };
 
+        let connected_at = Instant::now();
         match connect_and_listen(&ws_url, &bot_user_id, &message_tx, &dedup_cache, &mut shutdown_rx).await {
-            Ok(()) => {
-                consecutive_errors = 0;
-                debug!("Slack WS connection closed cleanly; reconnecting");
+            Ok(ListenOutcome::ShutdownRequested) => break,
+            Ok(ListenOutcome::PeerClosed) => {
+                let lived = connected_at.elapsed();
+                // Slack rotates its Socket Mode URL, so a close after real
+                // service is routine. One that arrives immediately is a server
+                // refusing to hold the socket: count it, or the loop reopens
+                // `apps.connections.open` forever with neither cap nor backoff.
+                if connection_was_productive(lived) {
+                    consecutive_errors = 0;
+                    debug!(lived_secs = lived.as_secs(), "Slack WS closed by peer; reconnecting");
+                    continue;
+                }
+                consecutive_errors += 1;
+                warn!(
+                    lived_ms = lived.as_millis() as u64,
+                    consecutive_errors, "Slack WS closed by peer immediately after connecting"
+                );
+                if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
+                    error!("Slack max reconnect attempts reached");
+                    fault.report(format!(
+                        "Slack WebSocket closed on connect {consecutive_errors} times in a row"
+                    ));
+                    break;
+                }
+                let delay = backoff_delay(consecutive_errors);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown_rx.changed() => break,
+                }
             }
             Err(e) => {
                 consecutive_errors += 1;
                 warn!(error = %e, consecutive_errors, "Slack WS connection error");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("Slack max reconnect attempts reached");
+                    fault.report(format!(
+                        "Slack WebSocket connection failed {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
                 let delay = backoff_delay(consecutive_errors);
@@ -88,7 +126,7 @@ async fn connect_and_listen(
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
     dedup_cache: &DedupCache,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<(), ChannelError> {
+) -> Result<ListenOutcome, ChannelError> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::connect_async_tls_with_config;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -128,7 +166,7 @@ async fn connect_and_listen(
                             "hello" => debug!("Slack Socket Mode hello"),
                             "disconnect" => {
                                 debug!(reason = ?envelope.reason, "Slack requested disconnect; reconnecting");
-                                return Ok(());
+                                return Ok(ListenOutcome::PeerClosed);
                             }
                             "events_api" => {
                                 if let Some(payload) = envelope.payload {
@@ -143,7 +181,7 @@ async fn connect_and_listen(
                     }
                     Some(Ok(WsMessage::Close(_))) => {
                         debug!("Slack WS received close frame");
-                        return Ok(());
+                        return Ok(ListenOutcome::PeerClosed);
                     }
                     Some(Err(e)) => {
                         return Err(ChannelError::ConnectionFailed(format!("Slack WS read error: {e}")));
@@ -156,7 +194,7 @@ async fn connect_and_listen(
             }
             _ = shutdown_rx.changed() => {
                 debug!("Slack WS shutdown during listen");
-                return Ok(());
+                return Ok(ListenOutcome::ShutdownRequested);
             }
         }
     }

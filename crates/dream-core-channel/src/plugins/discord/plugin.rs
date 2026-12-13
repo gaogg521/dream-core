@@ -10,6 +10,7 @@ use tracing::info;
 use crate::constants::DISCORD_MESSAGE_LIMIT;
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
+use crate::plugin_fault::PluginFaultReporter;
 use crate::types::{BotInfo, PluginConfig, PluginStatus, PluginType, UnifiedOutgoingMessage};
 
 use super::api::DiscordApi;
@@ -26,6 +27,7 @@ const DEDUP_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 pub struct DiscordPlugin {
     // Lifecycle state
     status: PluginStatus,
+    fault: PluginFaultReporter,
     bot_info: Option<BotInfo>,
     last_error: Option<String>,
     /// Bot user id (snowflake), used to filter self-echoes and strip mentions.
@@ -50,6 +52,7 @@ impl Default for DiscordPlugin {
     fn default() -> Self {
         Self {
             status: PluginStatus::Created,
+            fault: PluginFaultReporter::detached(),
             bot_info: None,
             last_error: None,
             bot_user_id: String::new(),
@@ -133,7 +136,9 @@ impl ChannelPlugin for DiscordPlugin {
         let PluginCallbacks {
             message_tx,
             confirm_tx: _,
+            fault,
         } = callbacks;
+        self.fault = fault.clone();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         self.shutdown_tx = Some(shutdown_tx);
@@ -150,6 +155,7 @@ impl ChannelPlugin for DiscordPlugin {
             message_tx,
             Arc::clone(&dedup_cache),
             shutdown_rx,
+            fault,
         )));
 
         let mut cleanup_shutdown = self.shutdown_tx.as_ref().expect("shutdown_tx just set").subscribe();
@@ -227,7 +233,7 @@ impl ChannelPlugin for DiscordPlugin {
     }
 
     fn status(&self) -> PluginStatus {
-        self.status
+        self.fault.apply(self.status)
     }
 
     fn last_error(&self) -> Option<&str> {

@@ -7,6 +7,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::constants::DISCORD_EVENT_DEDUP_TTL;
 use crate::error::ChannelError;
+use crate::plugin_fault::PluginFaultReporter;
+use crate::reconnect::connection_was_productive;
 use crate::types::UnifiedIncomingMessage;
 
 use super::api::DiscordApi;
@@ -42,7 +44,9 @@ struct Session {
 
 /// Maintain the Discord Gateway connection: connect, IDENTIFY (or RESUME),
 /// heartbeat, dispatch MESSAGE_CREATE, and reconnect with backoff. Exits on
-/// shutdown or after `MAX_RECONNECT_ATTEMPTS` consecutive failures.
+/// shutdown or after `MAX_RECONNECT_ATTEMPTS` consecutive failures, reporting
+/// the latter through `fault` so the plugin stops advertising itself as running.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn gateway_loop(
     api: Arc<DiscordApi>,
     token: String,
@@ -50,6 +54,7 @@ pub(super) async fn gateway_loop(
     message_tx: mpsc::Sender<UnifiedIncomingMessage>,
     dedup_cache: DedupCache,
     mut shutdown_rx: watch::Receiver<bool>,
+    fault: PluginFaultReporter,
 ) {
     let mut session = Session::default();
     let mut consecutive_errors: u32 = 0;
@@ -72,6 +77,9 @@ pub(super) async fn gateway_loop(
                     warn!(error = %e, consecutive_errors, "Discord GET /gateway/bot failed");
                     if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                         error!("Discord max reconnect attempts reached");
+                        fault.report(format!(
+                            "Discord GET /gateway/bot failed {consecutive_errors} times in a row"
+                        ));
                         break;
                     }
                     if sleep_or_shutdown(backoff_delay(consecutive_errors), &mut shutdown_rx).await {
@@ -82,6 +90,7 @@ pub(super) async fn gateway_loop(
             }
         };
 
+        let connected_at = Instant::now();
         match connect_and_run(
             &gateway_ws_url(&base_url),
             resume,
@@ -96,13 +105,39 @@ pub(super) async fn gateway_loop(
         {
             Ok(ConnResult::Shutdown) => break,
             Ok(ConnResult::Reconnect) => {
-                consecutive_errors = 0;
+                let lived = connected_at.elapsed();
+                // A gateway that asks to reconnect after real service is
+                // routine. One that closes immediately is refusing to hold the
+                // session: count it, or neither the attempt cap nor the backoff
+                // ever applies and the loop spins on IDENTIFY.
+                if connection_was_productive(lived) {
+                    consecutive_errors = 0;
+                    continue;
+                }
+                consecutive_errors += 1;
+                warn!(
+                    lived_ms = lived.as_millis() as u64,
+                    consecutive_errors, "Discord gateway closed immediately after connecting"
+                );
+                if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
+                    error!("Discord max reconnect attempts reached");
+                    fault.report(format!(
+                        "Discord gateway closed on connect {consecutive_errors} times in a row"
+                    ));
+                    break;
+                }
+                if sleep_or_shutdown(backoff_delay(consecutive_errors), &mut shutdown_rx).await {
+                    break;
+                }
             }
             Err(e) => {
                 consecutive_errors += 1;
                 warn!(error = %e, consecutive_errors, "Discord gateway connection error");
                 if consecutive_errors >= MAX_RECONNECT_ATTEMPTS {
                     error!("Discord max reconnect attempts reached");
+                    fault.report(format!(
+                        "Discord gateway connection failed {consecutive_errors} times in a row"
+                    ));
                     break;
                 }
                 if sleep_or_shutdown(backoff_delay(consecutive_errors), &mut shutdown_rx).await {
