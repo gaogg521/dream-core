@@ -44,6 +44,11 @@ impl PreSendHook for AssistantRulesHook {
         if ctx.session.has_pending_session_new_prelude() {
             return prompt;
         }
+        // Agents that take a system prompt already have the rules standing;
+        // a second copy on every prompt would be paid for and ignored.
+        if ctx.params.rules_in_system_prompt() {
+            return prompt;
+        }
         match ctx.params.preset_context.as_deref() {
             Some(rules) if !rules.trim().is_empty() => format_assistant_rules(rules, &prompt),
             _ => prompt,
@@ -71,7 +76,13 @@ impl PreSendHook for SessionNewPreludeHook {
         let skills = with_host_local_ocr_skill(&ctx.params.config.skills);
         let config = InjectionConfig {
             user_id: &ctx.params.user_id,
-            preset_context: ctx.params.preset_context.as_deref(),
+            // Already in the system prompt for agents that take one; the
+            // skills index below still belongs on the first prompt either way.
+            preset_context: if ctx.params.rules_in_system_prompt() {
+                None
+            } else {
+                ctx.params.preset_context.as_deref()
+            },
             // Every supported desktop host has one platform-specific local
             // OCR skill. It is a built-in default, not a user opt-in, so
             // bridged text-only sessions can inspect image attachments before

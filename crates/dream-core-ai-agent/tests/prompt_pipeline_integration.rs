@@ -123,6 +123,11 @@ fn make_pipeline() -> PromptPipeline {
     ])
 }
 
+/// A backend whose catalog row does NOT declare `system_prompt_via_meta_field`,
+/// so the assistant's rules can only reach it as prompt text. Claude Code does
+/// declare it (migration 066), which is why these cases cannot use it.
+const RULES_IN_PROMPT_BACKEND: &str = "codex";
+
 /// How many `[Assistant Rules]` blocks a prompt carries.
 fn rules_blocks(prompt: &str) -> usize {
     prompt.matches("[Assistant Rules]").count()
@@ -133,7 +138,7 @@ fn rules_blocks(prompt: &str) -> usize {
 /// First prompt after session/new: prelude block injected, flag consumed.
 #[tokio::test(flavor = "current_thread")]
 async fn brand_new_first_prompt_injects_preset_context() {
-    let params = fixture_params("claude", Some("Rule A"), true).await;
+    let params = fixture_params(RULES_IN_PROMPT_BACKEND, Some("Rule A"), true).await;
     let skill_manager = fixture_skill_manager();
     let runtime = fixture_runtime();
     let mut session = AcpSession::new(None, None, HashMap::new());
@@ -169,7 +174,7 @@ async fn brand_new_first_prompt_injects_preset_context() {
 /// per compaction because its rules lived solely in the first message.
 #[tokio::test(flavor = "current_thread")]
 async fn second_prompt_carries_the_rules_again() {
-    let params = fixture_params("claude", Some("Rule A"), true).await;
+    let params = fixture_params(RULES_IN_PROMPT_BACKEND, Some("Rule A"), true).await;
     let skill_manager = fixture_skill_manager();
     let runtime = fixture_runtime();
     let mut session = AcpSession::new(None, None, HashMap::new());
@@ -213,7 +218,7 @@ async fn second_prompt_carries_the_rules_again() {
 /// rest of its life.
 #[tokio::test(flavor = "current_thread")]
 async fn resume_path_still_carries_the_rules() {
-    let params = fixture_params("claude", Some("Rule A"), true).await;
+    let params = fixture_params(RULES_IN_PROMPT_BACKEND, Some("Rule A"), true).await;
     let skill_manager = fixture_skill_manager();
     let runtime = fixture_runtime();
 
@@ -237,6 +242,86 @@ async fn resume_path_still_carries_the_rules() {
     assert!(
         out.ends_with("continue the story"),
         "user content should be last: {out}"
+    );
+}
+
+/// Claude Code takes the rules as a system prompt, so the prompt text must not
+/// carry them as well.
+///
+/// The system prompt is rebuilt every turn and is not part of the history the
+/// CLI's own compaction summarizes, so a rule put there cannot be summarized
+/// away — the whole point. A second copy prefixed onto every prompt would be
+/// paid for in tokens and say nothing new.
+#[tokio::test(flavor = "current_thread")]
+async fn an_agent_that_takes_a_system_prompt_gets_the_rules_there_not_in_the_text() {
+    let params = fixture_params("claude", Some("Only ever work on bilibili."), true).await;
+    assert!(
+        params.rules_in_system_prompt(),
+        "migration 066 declares this for Claude Code; without it the rest of this case is vacuous"
+    );
+
+    let meta = params.base_meta();
+    let append = meta
+        .get("systemPrompt")
+        .and_then(|prompt| prompt.get("append"))
+        .and_then(|text| text.as_str());
+    assert_eq!(
+        append,
+        Some("Only ever work on bilibili."),
+        "the rules must ride in _meta.systemPrompt.append: {meta:?}"
+    );
+
+    let skill_manager = fixture_skill_manager();
+    let runtime = fixture_runtime();
+    let pipeline = make_pipeline();
+    let mut session = AcpSession::new(None, None, HashMap::new());
+    session.mark_pending_session_new_prelude();
+
+    // First prompt, then a later one: neither may repeat the rules.
+    for turn in ["first", "second"] {
+        let mut ctx = PromptCtx {
+            session: &mut session,
+            params: &params,
+            skill_manager: &skill_manager,
+            runtime: &runtime,
+            files: &[],
+        };
+        let out = pipeline.pre_send(&mut ctx, turn.into()).await;
+        assert_eq!(rules_blocks(&out), 0, "turn '{turn}' repeated the rules: {out}");
+        assert!(!out.contains("Only ever work on bilibili."), "turn '{turn}': {out}");
+    }
+}
+
+/// A session with no rules has nothing to put in the system prompt, so the
+/// `_meta` must stay empty rather than carrying an empty `append` — Claude Code
+/// would take that as "append nothing", but an empty object is noise on the
+/// wire and makes `_meta` look like a field we always set.
+#[tokio::test(flavor = "current_thread")]
+async fn no_rules_means_no_system_prompt_in_the_metadata() {
+    for preset in [None, Some(""), Some("   ")] {
+        let params = fixture_params("claude", preset, true).await;
+        assert!(!params.rules_in_system_prompt(), "preset {preset:?}");
+        assert!(
+            params.base_meta().is_empty(),
+            "preset {preset:?}: {:?}",
+            params.base_meta()
+        );
+    }
+}
+
+/// A backend with no system-prompt support must still get the rules, as text.
+///
+/// This is the half that keeps the fix honest for Codex, Antigravity and
+/// anything else bridged later: the catalog flag decides the route, and the
+/// route that is not taken must not be the one that silently does nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_backend_without_system_prompt_support_still_gets_the_rules() {
+    let params = fixture_params(RULES_IN_PROMPT_BACKEND, Some("Rule A"), true).await;
+
+    assert!(!params.rules_in_system_prompt());
+    assert!(
+        params.base_meta().is_empty(),
+        "nothing should be sent to an agent that cannot read it"
     );
 }
 

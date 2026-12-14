@@ -60,11 +60,48 @@ impl AcpSessionParams {
     /// Build a `NewSessionRequest` using the pre-computed MCP servers.
     pub fn new_session_request(&self) -> NewSessionRequest {
         let req = NewSessionRequest::new(&self.workspace.path);
-        if self.mcp_servers.is_empty() {
+        let req = if self.mcp_servers.is_empty() {
             req
         } else {
             req.mcp_servers(self.mcp_servers.clone())
+        };
+        let meta = self.base_meta();
+        if meta.is_empty() { req } else { req.meta(meta) }
+    }
+
+    /// Whether this agent takes the assistant's rules as a system prompt.
+    ///
+    /// When it does, the rules go to `_meta.systemPrompt` on `session/new` and
+    /// the prompt-text hooks leave them alone: the system prompt survives the
+    /// agent's own compaction, so repeating them on every prompt would only
+    /// buy a second copy of something already standing. When it does not, the
+    /// hooks are the only route and do carry them every turn.
+    pub fn rules_in_system_prompt(&self) -> bool {
+        self.metadata.behavior_policy.system_prompt_via_meta_field
+            && self
+                .preset_context
+                .as_deref()
+                .is_some_and(|rules| !rules.trim().is_empty())
+    }
+
+    /// The `_meta` every `session/new` carries, before a caller adds its own.
+    ///
+    /// `open_session_resume` builds on this rather than replacing it —
+    /// `NewSessionRequest::meta` overwrites, so a resume that set only its own
+    /// `claudeCode.options.resume` would silently drop the system prompt and
+    /// run the rest of that session with no assistant rules at all.
+    pub fn base_meta(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut meta = serde_json::Map::new();
+        if self.rules_in_system_prompt()
+            && let Some(rules) = self.preset_context.as_deref()
+        {
+            let mut prompt = serde_json::Map::new();
+            // `append` keeps Claude Code's own preset and adds to it; an
+            // override would throw away the CLI's tool and workspace guidance.
+            prompt.insert("append".into(), serde_json::Value::String(rules.to_owned()));
+            meta.insert("systemPrompt".into(), serde_json::Value::Object(prompt));
         }
+        meta
     }
 }
 

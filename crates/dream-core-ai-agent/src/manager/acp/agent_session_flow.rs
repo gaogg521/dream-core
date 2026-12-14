@@ -126,7 +126,9 @@ impl AcpAgentManager {
     /// subsequent `session/prompt` to surface the same error to the user.
     pub(super) async fn open_session_resume(&self, session_id: &str) -> Result<String, AgentError> {
         if agent_metadata_uses_meta_resume(&self.params.metadata) {
-            let mut meta = serde_json::Map::new();
+            // Start from the params' own `_meta` (the assistant's system
+            // prompt, where the agent takes one): `meta()` overwrites.
+            let mut meta = self.params.base_meta();
             let mut claude_code = serde_json::Map::new();
             let mut options = serde_json::Map::new();
             options.insert("resume".into(), Value::String(session_id.to_owned()));

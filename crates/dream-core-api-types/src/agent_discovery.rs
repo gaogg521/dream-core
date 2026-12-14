@@ -81,6 +81,19 @@ pub struct BehaviorPolicy {
     #[serde(default)]
     pub session_load_via_meta_field: bool,
 
+    /// The agent accepts a client-supplied system prompt through
+    /// `session/new`'s `_meta.systemPrompt`.
+    ///
+    /// Where it is set, an assistant's rules are sent there instead of being
+    /// prefixed onto the prompt text: the system prompt is rebuilt every turn
+    /// and is not part of the history the agent's own compaction summarizes,
+    /// so a standing instruction put there cannot be summarized away. Where it
+    /// is not set, the rules ride on every prompt as a text prefix instead
+    /// (`manager::acp::AssistantRulesHook`) — same guarantee, paid for in
+    /// tokens once per turn.
+    #[serde(default)]
+    pub system_prompt_via_meta_field: bool,
+
     #[serde(default)]
     pub supports_team: bool,
 }
