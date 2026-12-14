@@ -3,6 +3,7 @@ pub mod acp_assembler;
 mod acp;
 mod acp_launch_policy;
 mod antigravity;
+mod claude_user_assets;
 mod context;
 pub(crate) mod dream_engine;
 mod native_cli;

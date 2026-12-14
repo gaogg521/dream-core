@@ -211,6 +211,11 @@ async fn resolve_claude_bridge_env(
              ~/.claude/settings.json may override this bridge's env vars"
         );
     }
+    // The isolation above replaces the config home wholesale, which also hides
+    // the operator's own `CLAUDE.md` and `agents/` — instructions Claude Code
+    // would load on every turn if it were run directly. Carry those across;
+    // `settings.json` and the MCP registry deliberately stay behind.
+    crate::factory::claude_user_assets::mirror_user_claude_assets(&config_dir);
 
     let base_url = claude_bridge_base_url(&row.base_url);
     if base_url != row.base_url.trim().trim_end_matches('/') {
