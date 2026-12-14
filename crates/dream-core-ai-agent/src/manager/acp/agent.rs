@@ -8,7 +8,7 @@ use crate::capability::skill_manager::AcpSkillManager;
 use crate::error::AgentError;
 use crate::factory::acp_assembler::AcpSessionParams;
 use crate::manager::acp::{
-    AcpSession, AcpSessionEvent, ImageAttachmentVisionHook, PermissionRouter, SessionNewPreludeHook,
+    AcpSession, AcpSessionEvent, AssistantRulesHook, ImageAttachmentVisionHook, PermissionRouter, SessionNewPreludeHook,
 };
 use crate::manager::process_registry::{register_session_process, unregister_agent_process};
 use crate::protocol::acp::{AcpProtocol, PermissionRequest};
@@ -745,6 +745,9 @@ impl AcpAgentManager {
         seed_startup_config_preferences(&mut session, &params, &startup_config_seed_base);
 
         let mut hooks: Vec<Arc<dyn crate::capability::prompt_pipeline::PreSendHook>> = vec![
+            // Before SessionNewPreludeHook: it peeks that hook's one-shot flag
+            // to stay out of the first prompt, which the prelude already covers.
+            Arc::new(AssistantRulesHook),
             Arc::new(SessionNewPreludeHook),
             Arc::new(ImageAttachmentVisionHook::default()),
         ];

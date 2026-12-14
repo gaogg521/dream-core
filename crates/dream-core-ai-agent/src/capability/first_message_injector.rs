@@ -37,9 +37,7 @@ pub async fn inject_first_message_prefix(
 ) -> String {
     if config.native_skill_support {
         return match config.preset_context {
-            Some(ctx) if !ctx.is_empty() => {
-                format!("[Assistant Rules]\n{ctx}\n[/Assistant Rules]\n\n{content}")
-            }
+            Some(ctx) if !ctx.is_empty() => crate::manager::acp::format_assistant_rules(ctx, content),
             _ => content.to_string(),
         };
     }

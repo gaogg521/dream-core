@@ -12,7 +12,9 @@ use std::sync::Arc;
 use dream_core_ai_agent::capability::AcpVisionPolicy;
 use dream_core_ai_agent::capability::prompt_pipeline::{PromptCtx, PromptPipeline};
 use dream_core_ai_agent::factory::acp_assembler::{AcpSessionParams, WorkspaceInfo, assemble_acp_params};
-use dream_core_ai_agent::manager::acp::{AcpSession, ImageAttachmentVisionHook, SessionNewPreludeHook};
+use dream_core_ai_agent::manager::acp::{
+    AcpSession, AssistantRulesHook, ImageAttachmentVisionHook, SessionNewPreludeHook,
+};
 use dream_core_ai_agent::registry::AgentRegistry;
 use dream_core_ai_agent::shared_kernel::ModelId;
 use dream_core_ai_agent::{AcpBuildExtra, AcpSkillManager, AgentRuntime};
@@ -110,11 +112,20 @@ fn fixture_runtime() -> AgentRuntime {
     AgentRuntime::new("conv-pp-test", "/tmp", 64)
 }
 
+/// Mirrors `AcpAgentManager::build`'s registration, order included — a
+/// pipeline that differs from production's makes every assertion here a
+/// statement about a pipeline nobody runs.
 fn make_pipeline() -> PromptPipeline {
     PromptPipeline::new(vec![
+        Arc::new(AssistantRulesHook),
         Arc::new(SessionNewPreludeHook),
         Arc::new(ImageAttachmentVisionHook::default()),
     ])
+}
+
+/// How many `[Assistant Rules]` blocks a prompt carries.
+fn rules_blocks(prompt: &str) -> usize {
+    prompt.matches("[Assistant Rules]").count()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -152,9 +163,12 @@ async fn brand_new_first_prompt_injects_preset_context() {
     );
 }
 
-/// Second prompt: no prelude, no reminder — pure passthrough.
+/// Second prompt: the rules come back, because compaction would otherwise have
+/// eaten the only copy. Used to assert pure passthrough — that assertion WAS
+/// the defect: a "bilibili only" session drifted to three other platforms once
+/// per compaction because its rules lived solely in the first message.
 #[tokio::test(flavor = "current_thread")]
-async fn second_prompt_is_passthrough() {
+async fn second_prompt_carries_the_rules_again() {
     let params = fixture_params("claude", Some("Rule A"), true).await;
     let skill_manager = fixture_skill_manager();
     let runtime = fixture_runtime();
@@ -184,12 +198,21 @@ async fn second_prompt_is_passthrough() {
         files: &[],
     };
     let out = pipeline.pre_send(&mut ctx, "second".into()).await;
-    assert_eq!(out, "second", "no prelude / no reminder expected on second turn");
+    assert_eq!(
+        rules_blocks(&out),
+        1,
+        "the rules must ride along once per turn, not zero and not twice: {out}"
+    );
+    assert!(out.contains("Rule A"), "rules body missing: {out}");
+    assert!(out.ends_with("second"), "user content should be at the end: {out}");
 }
 
-/// Resume path: no mark_pending_session_new_prelude — prompt must be unchanged.
+/// Resume path: no `mark_pending_session_new_prelude`, so the prelude hook
+/// stays silent — and the rules hook is why the rules still arrive. Before it
+/// existed, a session rebuilt after a restart ran with no rules at all for the
+/// rest of its life.
 #[tokio::test(flavor = "current_thread")]
-async fn resume_path_does_not_inject() {
+async fn resume_path_still_carries_the_rules() {
     let params = fixture_params("claude", Some("Rule A"), true).await;
     let skill_manager = fixture_skill_manager();
     let runtime = fixture_runtime();
@@ -209,7 +232,36 @@ async fn resume_path_does_not_inject() {
     };
 
     let out = pipeline.pre_send(&mut ctx, "continue the story".into()).await;
-    assert_eq!(out, "continue the story");
+    assert_eq!(rules_blocks(&out), 1, "resume must still carry the rules: {out}");
+    assert!(out.contains("Rule A"), "rules body missing: {out}");
+    assert!(
+        out.ends_with("continue the story"),
+        "user content should be last: {out}"
+    );
+}
+
+/// A session with no rules configured must not grow a `[Assistant Rules]`
+/// block out of nothing — an empty one would be a standing instruction that
+/// says nothing, spending tokens every turn to do it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_without_rules_is_left_alone() {
+    let skill_manager = fixture_skill_manager();
+    let runtime = fixture_runtime();
+    let pipeline = make_pipeline();
+
+    for preset in [None, Some(""), Some("   \n  ")] {
+        let params = fixture_params("claude", preset, true).await;
+        let mut session = AcpSession::new(None, None, HashMap::new());
+        let mut ctx = PromptCtx {
+            session: &mut session,
+            params: &params,
+            skill_manager: &skill_manager,
+            runtime: &runtime,
+            files: &[],
+        };
+        let out = pipeline.pre_send(&mut ctx, "hi".into()).await;
+        assert_eq!(out, "hi", "unexpected injection for preset {preset:?}: {out}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
