@@ -85,6 +85,10 @@ fn gate(upstream: Arc<EnterpriseUpstreamService>) -> dream_core_app::LocalToolSe
         upstream,
         events: None,
         conversations: None,
+        // No store: the gate marks the local policy loaded and runs with none,
+        // which is what these cases assume — they are about the company's
+        // approval dimension, not the machine's own rules.
+        preferences: None,
     }
 }
 

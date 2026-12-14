@@ -95,7 +95,9 @@ pub use runtime_prepare::RuntimePrepareService;
 pub use send_policy::{SendPolicy, SendPolicyService};
 pub use settings::SettingsService;
 pub use team_memory::{TeamMemoryItem, TeamMemoryService, TeamMemorySnapshot};
-pub use tool_security::{ToolSecurityPolicy, ToolSecurityService};
+pub use tool_security::{
+    LOCAL_TOOL_POLICY_KEY, LocalToolPolicy, ToolSecurityPolicy, ToolSecurityService, hosts_in_text,
+};
 pub use topup::TopupService;
 pub use trial_key::TrialKeyService;
 pub use version::VersionCheckService;

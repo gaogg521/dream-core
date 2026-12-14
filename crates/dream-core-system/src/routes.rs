@@ -164,6 +164,10 @@ pub fn system_routes(state: SystemRouterState) -> Router {
         .route("/api/content-inspection/rules", post(set_inspection_rules))
         .route("/api/tool-security/policy", post(set_tool_security_policy))
         .route(
+            "/api/tool-security/local-policy",
+            get(get_local_tool_policy).post(set_local_tool_policy),
+        )
+        .route(
             "/api/enterprise/upstream",
             post(set_enterprise_upstream).delete(clear_enterprise_upstream),
         )
@@ -511,6 +515,62 @@ async fn set_tool_security_policy(
     let Json(policy) = body.map_err(ApiError::from)?;
     state.tool_security.set_policy(policy);
     Ok(Json(ApiResponse::ok(state.tool_security.policy())))
+}
+
+/// Read the rules this machine's own user set.
+async fn get_local_tool_policy(
+    State(state): State<SystemRouterState>,
+    Extension(user): Extension<CurrentUser>,
+) -> Result<Json<ApiResponse<crate::tool_security::LocalToolPolicy>>, ApiError> {
+    Ok(Json(ApiResponse::ok(load_local_tool_policy(&state, &user.id).await)))
+}
+
+/// Set the rules this machine's own user wants, and remember them.
+///
+/// Both halves matter: the in-memory copy is what the tool-call gate reads on
+/// the very next call, and the stored copy is what survives a restart. Writing
+/// only one of them produces a rule that works until the app closes, or one
+/// that is configured and enforced by nobody — and the second failure is the
+/// one this whole endpoint exists to end.
+///
+/// Replace, not merge, for the same reason as the company policy: a user has
+/// to be able to clear a list, and a merge makes clearing inexpressible.
+async fn set_local_tool_policy(
+    State(state): State<SystemRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    body: Result<Json<crate::tool_security::LocalToolPolicy>, JsonRejection>,
+) -> Result<Json<ApiResponse<crate::tool_security::LocalToolPolicy>>, ApiError> {
+    let Json(policy) = body.map_err(ApiError::from)?;
+    let stored = serde_json::to_value(&policy)
+        .map_err(|e| ApiError::Internal(format!("could not serialize the tool policy: {e}")))?;
+    let mut update = dream_core_api_types::UpdateClientPreferencesRequest::new();
+    update.insert(crate::tool_security::LOCAL_TOOL_POLICY_KEY.to_owned(), stored);
+    state
+        .client_pref_service
+        .update_preferences(&user.id, update)
+        .await
+        .map_err(ApiError::from)?;
+    state.tool_security.set_local_policy(policy);
+    Ok(Json(ApiResponse::ok(state.tool_security.local_policy())))
+}
+
+/// The stored local policy, or the default when there is none / it is
+/// unreadable. A policy that cannot be parsed must not take the gate down with
+/// it: the honest fallback is "no local rules", which is what a machine that
+/// never had any already runs with.
+async fn load_local_tool_policy(state: &SystemRouterState, user_id: &str) -> crate::tool_security::LocalToolPolicy {
+    let prefs = state
+        .client_pref_service
+        .get_preferences(user_id, Some(&[crate::tool_security::LOCAL_TOOL_POLICY_KEY]))
+        .await
+        .unwrap_or_default();
+    match prefs.get(crate::tool_security::LOCAL_TOOL_POLICY_KEY) {
+        Some(value) => serde_json::from_value(value.clone()).unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "stored tool policy is unreadable; running with no local rules");
+            crate::tool_security::LocalToolPolicy::default()
+        }),
+        None => crate::tool_security::LocalToolPolicy::default(),
+    }
 }
 
 /// The renderer's push of the company-server channel (C0-1 plan A): the

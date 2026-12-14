@@ -1808,7 +1808,16 @@ pub struct LocalToolSecurityGate {
     pub events: Option<std::sync::Arc<dyn dream_core_realtime::EventBroadcaster>>,
     /// Names the conversation in an approval request when the caller only knows
     /// its id (the ACP path). `None` where there is no conversation store (tests).
+    ///
+    /// Also carries this conversation's own `extra.allowedHosts`, so a scope
+    /// set on one conversation is enforced on its tool calls and nowhere else.
     pub conversations: Option<std::sync::Arc<dyn dream_core_db::IConversationRepository>>,
+    /// Where the machine's own tool rules are stored.
+    ///
+    /// The policy service holds no database, so the first call of each process
+    /// loads them through here — a guardrail that only starts working after
+    /// something else happens to write it would be worse than none.
+    pub preferences: Option<std::sync::Arc<dyn dream_core_db::IClientPreferenceRepository>>,
 }
 
 /// Mirrors `dream_domain_workflow::TERMINAL_APPROVAL_TIMEOUT_MS` (not
@@ -1862,7 +1871,22 @@ impl LocalToolSecurityGate {
         is_terminal_tool: bool,
         context: &dream_core_ai_agent::ToolCallContext,
     ) -> Result<Option<String>, String> {
-        if let Some(reason) = self.policy.check(command_text, is_network_fetch) {
+        self.ensure_local_policy_loaded(user_id).await;
+        // Only a command that names a URL can be refused by a host allowlist,
+        // and most commands name none. Without this the conversation lookup
+        // would run on every `ls` and `cargo build` a session ever issues —
+        // one indexed read each, but a session makes hundreds, and one of the
+        // field reports this gate answers came from a user whose database had
+        // grown to 810 MB.
+        let conversation_hosts = if dream_core_system::hosts_in_text(command_text).is_empty() {
+            Vec::new()
+        } else {
+            self.conversation_allowed_hosts(user_id, context).await
+        };
+        if let Some(reason) = self
+            .policy
+            .check_in_conversation(command_text, is_network_fetch, &conversation_hosts)
+        {
             return Ok(Some(reason));
         }
         if is_terminal_tool && self.policy.policy().terminal_tools_require_approval {
@@ -1883,6 +1907,74 @@ impl LocalToolSecurityGate {
             return self.run_remote_terminal_approval(user_id, command_text, context).await;
         }
         Ok(None)
+    }
+
+    /// Read the machine's own tool rules once per process.
+    ///
+    /// Failure is not fatal and not retried per call: a store that cannot be
+    /// read gives the same answer as a store with nothing in it, and a lookup
+    /// repeated on every tool call would turn one bad read into a permanent
+    /// tax. The warning names it so the silence is explainable.
+    async fn ensure_local_policy_loaded(&self, user_id: &str) {
+        if self.policy.local_policy_loaded() {
+            return;
+        }
+        let Some(preferences) = self.preferences.as_ref() else {
+            self.policy.mark_local_policy_loaded();
+            return;
+        };
+        match preferences
+            .get_by_keys(user_id, &[dream_core_system::LOCAL_TOOL_POLICY_KEY])
+            .await
+        {
+            Ok(rows) => {
+                let stored = rows
+                    .iter()
+                    .find(|row| row.key == dream_core_system::LOCAL_TOOL_POLICY_KEY)
+                    .and_then(|row| serde_json::from_str::<dream_core_system::LocalToolPolicy>(&row.value).ok());
+                match stored {
+                    Some(policy) => self.policy.set_local_policy(policy),
+                    None => self.policy.mark_local_policy_loaded(),
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "could not read this machine's tool rules; running with none");
+                self.policy.mark_local_policy_loaded();
+            }
+        }
+    }
+
+    /// The `extra.allowedHosts` of the conversation this call belongs to.
+    ///
+    /// Empty when there is no conversation, no store, or no list — all of
+    /// which mean "this conversation adds no restriction of its own", never
+    /// "allow nothing".
+    async fn conversation_allowed_hosts(
+        &self,
+        user_id: &str,
+        context: &dream_core_ai_agent::ToolCallContext,
+    ) -> Vec<String> {
+        let (Some(id), Some(conversations)) = (context.conversation_id.as_deref(), self.conversations.as_ref()) else {
+            return Vec::new();
+        };
+        let Ok(Some(row)) = conversations.get(user_id, id).await else {
+            return Vec::new();
+        };
+        // `extra` is stored as JSON text; unparsable means no list, not no hosts.
+        let Ok(extra) = serde_json::from_str::<serde_json::Value>(&row.extra) else {
+            return Vec::new();
+        };
+        extra
+            .get("allowedHosts")
+            .and_then(serde_json::Value::as_array)
+            .map(|hosts| {
+                hosts
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn announce(&self, name: &str, payload: serde_json::Value) {

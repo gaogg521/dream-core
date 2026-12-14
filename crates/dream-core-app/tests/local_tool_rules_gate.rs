@@ -1,0 +1,235 @@
+//! The machine's own tool rules, enforced through the real gate.
+//!
+//! `tool_security`'s unit tests cover the decision; these cover the wiring,
+//! which is where this feature could silently do nothing:
+//!
+//! - The policy service holds no database, so the gate loads the stored rules
+//!   on its first call. A `GET /api/tool-security/local-policy` reads the store
+//!   directly and would pass even if that load never happened — the route and
+//!   the gate are two different readers.
+//! - A conversation's own `extra.allowedHosts` is read through the
+//!   conversation repository, keyed by the id the ACP path puts on the call
+//!   context. A typo in that key is invisible to every unit test.
+//!
+//! Both are driven here against a real in-memory database.
+
+use std::sync::Arc;
+
+use dream_core_ai_agent::{ToolCallContext, ToolCallSecurityGate};
+use dream_core_db::models::ConversationRow;
+use dream_core_db::{
+    IClientPreferenceRepository, IConversationRepository, SqliteClientPreferenceRepository,
+    SqliteConversationRepository, init_database_memory,
+};
+use dream_core_system::{EnterpriseUpstreamService, LOCAL_TOOL_POLICY_KEY, ToolSecurityService};
+
+const USER: &str = "system_default_user";
+
+struct Fixture {
+    gate: dream_core_app::LocalToolSecurityGate,
+    conversations: Arc<dyn IConversationRepository>,
+    _db: dream_core_db::Database,
+}
+
+/// A gate wired exactly as `AppServices` wires the personal build's, with the
+/// stored policy already in the preference table — the state a machine is in
+/// after its user saved rules and the app restarted.
+async fn fixture(stored_policy: Option<&str>) -> Fixture {
+    let db = init_database_memory().await.expect("in-memory database");
+    let preferences: Arc<dyn IClientPreferenceRepository> =
+        Arc::new(SqliteClientPreferenceRepository::new(db.pool().clone()));
+    let conversations: Arc<dyn IConversationRepository> =
+        Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+
+    if let Some(value) = stored_policy {
+        preferences
+            .upsert_batch(USER, &[(LOCAL_TOOL_POLICY_KEY, value)])
+            .await
+            .expect("store the policy");
+    }
+
+    let gate = dream_core_app::LocalToolSecurityGate {
+        policy: Arc::new(ToolSecurityService::new()),
+        upstream: Arc::new(EnterpriseUpstreamService::new()),
+        events: None,
+        conversations: Some(conversations.clone()),
+        preferences: Some(preferences),
+    };
+    Fixture {
+        gate,
+        conversations,
+        _db: db,
+    }
+}
+
+/// A conversation carrying `extra`, as the ACP path would find it.
+async fn seed_conversation(repo: &Arc<dyn IConversationRepository>, id: &str, extra: &str) {
+    let row = ConversationRow {
+        id: id.to_owned(),
+        user_id: USER.to_owned(),
+        name: "scoped".to_owned(),
+        r#type: "acp".to_owned(),
+        extra: extra.to_owned(),
+        model: None,
+        status: Some("finished".to_owned()),
+        source: Some("dream".to_owned()),
+        channel_chat_id: None,
+        pinned: false,
+        pinned_at: None,
+        created_at: 0,
+        updated_at: 0,
+        project_id: None,
+        folder_id: None,
+        name_source: None,
+    };
+    repo.create(&row).await.expect("seed conversation");
+}
+
+fn context(conversation_id: &str) -> ToolCallContext {
+    ToolCallContext {
+        conversation_id: Some(conversation_id.to_owned()),
+        ..ToolCallContext::default()
+    }
+}
+
+#[tokio::test]
+async fn the_gate_loads_the_stored_rules_on_its_first_call() {
+    // The whole point of the feature: rules saved before this process started
+    // must apply to the very first tool call, not only after something else
+    // happens to push them in.
+    let fx = fixture(Some(
+        r#"{"allowedHosts":["bilibili.com"],"blockedCommandPatterns":["kimi-webbridge"]}"#,
+    ))
+    .await;
+
+    let refusal = fx
+        .gate
+        .check(USER, "curl https://www.xiaoheihe.cn/post", true, false)
+        .await
+        .expect("the check itself must not fail")
+        .expect("an off-list host must be refused");
+    assert!(refusal.contains("www.xiaoheihe.cn"), "{refusal}");
+    assert!(refusal.contains("your own tool rules"), "{refusal}");
+
+    let blocked = fx
+        .gate
+        .check(USER, "kimi-webbridge.exe --serve", true, true)
+        .await
+        .expect("no failure")
+        .expect("the user's own blocked text must be refused");
+    assert!(blocked.contains("kimi-webbridge"), "{blocked}");
+
+    assert_eq!(
+        fx.gate
+            .check(USER, "curl https://api.bilibili.com/x", true, false)
+            .await
+            .expect("no failure"),
+        None,
+        "an allowed host must pass"
+    );
+}
+
+#[tokio::test]
+async fn a_machine_with_no_stored_rules_allows_everything() {
+    // The posture every existing install upgrades into. A guardrail that
+    // starts refusing on upgrade would be a worse bug than the gap it closes.
+    let fx = fixture(None).await;
+
+    assert_eq!(
+        fx.gate
+            .check(USER, "curl https://anything.test/", true, true)
+            .await
+            .expect("no failure"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_stored_policy_degrades_to_no_rules() {
+    // Not to a failed tool call, and not to a refusal: a policy nobody can
+    // parse is the same situation as a machine that never had one.
+    let fx = fixture(Some("{not json at all")).await;
+
+    assert_eq!(
+        fx.gate
+            .check(USER, "curl https://anything.test/", true, true)
+            .await
+            .expect("no failure"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_conversations_own_allowlist_is_read_from_its_extra() {
+    // The key is `allowedHosts` in `conversation.extra`; a typo here is
+    // invisible to every unit test because nothing else reads that field.
+    let fx = fixture(None).await;
+    seed_conversation(&fx.conversations, "conv-scoped", r#"{"allowedHosts":["bilibili.com"]}"#).await;
+
+    let refusal = fx
+        .gate
+        .check_in_context(
+            USER,
+            "curl https://creator.douyin.com/upload",
+            true,
+            false,
+            &context("conv-scoped"),
+        )
+        .await
+        .expect("no failure")
+        .expect("a host outside this conversation's list must be refused");
+    assert!(refusal.contains("this conversation's allowed hosts"), "{refusal}");
+
+    assert_eq!(
+        fx.gate
+            .check_in_context(
+                USER,
+                "curl https://member.bilibili.com/upload",
+                true,
+                false,
+                &context("conv-scoped")
+            )
+            .await
+            .expect("no failure"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_conversation_without_the_key_adds_no_restriction() {
+    let fx = fixture(None).await;
+    seed_conversation(&fx.conversations, "conv-plain", r#"{"session_mode":"yolo"}"#).await;
+
+    assert_eq!(
+        fx.gate
+            .check_in_context(USER, "curl https://anything.test/", true, false, &context("conv-plain"))
+            .await
+            .expect("no failure"),
+        None,
+        "no list means no restriction, never 'allow nothing'"
+    );
+}
+
+#[tokio::test]
+async fn a_command_naming_no_url_is_decided_without_reading_the_conversation() {
+    // The short-circuit that keeps this off the hot path: a session issues
+    // hundreds of commands that name no host, and a conversation lookup on
+    // each of them would be pure cost. Asserted through behaviour — a
+    // conversation id that does not exist would make the read fail, and the
+    // call must still be allowed.
+    let fx = fixture(None).await;
+
+    assert_eq!(
+        fx.gate
+            .check_in_context(
+                USER,
+                "cargo build --release",
+                false,
+                true,
+                &context("conv-does-not-exist")
+            )
+            .await
+            .expect("no failure"),
+        None
+    );
+}

@@ -398,6 +398,11 @@ impl AppServices {
 
         let conversation_repo: Arc<dyn IConversationRepository> =
             Arc::new(SqliteConversationRepository::new(database.pool().clone()));
+        // Where the machine's own tool rules live. The tool-call gate reads
+        // them through here on its first call — see `ensure_local_policy_loaded`.
+        let client_pref_repo: Arc<dyn dream_core_db::IClientPreferenceRepository> = Arc::new(
+            dream_core_db::SqliteClientPreferenceRepository::new(database.pool().clone()),
+        );
         let skill_repo: Arc<dyn ISkillRepository> = Arc::new(SqliteSkillRepository::new(database.pool().clone()));
 
         // Project-bind service (side branch). temp_root mirrors the existing
@@ -590,6 +595,7 @@ impl AppServices {
                 upstream: enterprise_upstream.clone(),
                 events: Some(event_bus.clone()),
                 conversations: Some(conversation_repo.clone()),
+                preferences: Some(client_pref_repo.clone()),
             })),
             // Enterprise memory recall (P2-2 §B.4 完整版): a per-turn ACP
             // prompt hook injects the caller's readable memory into every

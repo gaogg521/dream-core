@@ -139,3 +139,38 @@ fn a_missing_source_is_not_an_error() {
 
     assert_eq!(report, MirrorReport::default());
 }
+
+/// An operator who relocated their own config home must have THAT read, not
+/// `~/.claude` — mirroring an empty directory over the top of their real one
+/// would take their instructions away instead of carrying them across.
+///
+/// Our own spawn env is built separately and never set on this process, so
+/// reading the variable here cannot pick up the isolated home we are about to
+/// hand the child.
+#[test]
+fn a_relocated_config_home_is_the_one_read() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let relocated = tmp.path().join("elsewhere");
+    fs::create_dir_all(&relocated).expect("relocated home");
+
+    // SAFETY: nextest runs each test in its own process, so no other test can
+    // observe this environment.
+    unsafe {
+        std::env::set_var(dream_core_common::CLAUDE_CONFIG_DIR_ENV_KEY, &relocated);
+    }
+    assert_eq!(user_claude_home().as_deref(), Some(relocated.as_path()));
+
+    unsafe {
+        std::env::set_var(dream_core_common::CLAUDE_CONFIG_DIR_ENV_KEY, "   ");
+    }
+    assert_eq!(
+        user_claude_home(),
+        dirs::home_dir().map(|home| home.join(".claude")),
+        "a blank value is not a relocation"
+    );
+
+    unsafe {
+        std::env::remove_var(dream_core_common::CLAUDE_CONFIG_DIR_ENV_KEY);
+    }
+    assert_eq!(user_claude_home(), dirs::home_dir().map(|home| home.join(".claude")));
+}
