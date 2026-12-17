@@ -174,3 +174,73 @@ fn a_relocated_config_home_is_the_one_read() {
     }
     assert_eq!(user_claude_home(), dirs::home_dir().map(|home| home.join(".claude")));
 }
+
+#[test]
+fn a_second_mirror_with_nothing_changed_copies_nothing() {
+    // The directory this mirrors held 230 files on a real machine and was
+    // copied whole on every bridge env resolution — which is every runtime
+    // ensure and every restart.
+    let root = tempfile::tempdir().unwrap();
+    let source = source_with_everything(root.path());
+    let bridge = root.path().join("bridge");
+    std::fs::create_dir_all(&bridge).unwrap();
+
+    let first = mirror_from(&source, &bridge);
+    assert_eq!(first.copied, vec!["CLAUDE.md".to_owned(), "agents".to_owned()]);
+
+    let second = mirror_from(&source, &bridge);
+    assert_eq!(second.copied, Vec::<String>::new(), "nothing changed, nothing to copy");
+    assert_eq!(second.removed, Vec::<String>::new());
+    // And the mirror still holds everything it did.
+    assert!(bridge.join("CLAUDE.md").is_file());
+    assert!(bridge.join("agents").join("reviewer.md").is_file());
+}
+
+#[test]
+fn an_edited_file_inside_the_directory_is_re_copied() {
+    let root = tempfile::tempdir().unwrap();
+    let source = source_with_everything(root.path());
+    let bridge = root.path().join("bridge");
+    std::fs::create_dir_all(&bridge).unwrap();
+    mirror_from(&source, &bridge);
+
+    // A different length is enough on its own; a same-length edit is caught by
+    // the timestamp, which this sleep makes observable on a coarse clock.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(
+        &source.join("agents").join("reviewer.md"),
+        "a completely different body",
+    );
+
+    let report = mirror_from(&source, &bridge);
+    assert_eq!(report.copied, vec!["agents".to_owned()]);
+    assert_eq!(
+        std::fs::read_to_string(bridge.join("agents").join("reviewer.md")).unwrap(),
+        "a completely different body"
+    );
+}
+
+#[test]
+fn a_definition_the_operator_deleted_is_dropped_from_the_mirror() {
+    // The reason this was a wipe-and-recopy in the first place: a sync that
+    // only copies would leave a withdrawn agent instructing the model forever.
+    let root = tempfile::tempdir().unwrap();
+    let source = source_with_everything(root.path());
+    let bridge = root.path().join("bridge");
+    std::fs::create_dir_all(&bridge).unwrap();
+    mirror_from(&source, &bridge);
+    assert!(bridge.join("agents").join("reviewer.md").is_file());
+
+    std::fs::remove_file(source.join("agents").join("reviewer.md")).unwrap();
+    let report = mirror_from(&source, &bridge);
+
+    assert_eq!(
+        report.copied,
+        vec!["agents".to_owned()],
+        "the sync itself changed something"
+    );
+    assert!(
+        !bridge.join("agents").join("reviewer.md").exists(),
+        "a withdrawn definition must not survive in the mirror"
+    );
+}

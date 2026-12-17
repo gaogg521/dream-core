@@ -104,8 +104,9 @@ pub(crate) fn mirror_from(source: &Path, bridge_home: &Path) -> MirrorReport {
         let from = source.join(name);
         let to = bridge_home.join(name);
         if from.is_file() {
-            match std::fs::copy(&from, &to) {
-                Ok(_) => report.copied.push(name.to_owned()),
+            match copy_if_changed(&from, &to) {
+                Ok(true) => report.copied.push(name.to_owned()),
+                Ok(false) => {}
                 Err(error) => warn!(
                     error = %error,
                     from = %from.display(),
@@ -126,16 +127,16 @@ pub(crate) fn mirror_from(source: &Path, bridge_home: &Path) -> MirrorReport {
         let from = source.join(name);
         let to = bridge_home.join(name);
         if from.is_dir() {
-            // Replace rather than merge: a definition the operator deleted
-            // must not survive in the mirror.
-            if to.exists()
-                && let Err(error) = std::fs::remove_dir_all(&to)
-            {
-                warn!(error = %error, path = %to.display(), "claude-bridge: could not clear the mirror directory");
-                continue;
-            }
-            match copy_dir_recursive(&from, &to) {
-                Ok(()) => report.copied.push(name.to_owned()),
+            // Synced, not wiped and recopied. Still replace rather than merge
+            // — a definition the operator deleted must not survive here — but
+            // reached by removing what the source no longer has instead of by
+            // removing everything. The real directory this mirrors held 230
+            // agent files on one machine, and the whole of it was copied on
+            // every single bridge env resolution, which is every runtime
+            // ensure and restart.
+            match sync_dir(&from, &to) {
+                Ok(true) => report.copied.push(name.to_owned()),
+                Ok(false) => {}
                 Err(error) => warn!(
                     error = %error,
                     from = %from.display(),
@@ -170,21 +171,70 @@ fn paths_are_same(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Copy `from` onto `to` unless `to` already holds it. Returns whether a copy
+/// happened.
+///
+/// "Already holds it" is same length and a destination no older than the
+/// source. `std::fs::copy` does not promise to carry the modification time
+/// across, so this cannot compare the two for equality — but the mirror is
+/// always written after the source is read, so a destination that is older
+/// than its source means the source was touched since.
+fn copy_if_changed(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if let (Ok(src), Ok(dst)) = (from.metadata(), to.metadata())
+        && src.len() == dst.len()
+        && let (Ok(src_at), Ok(dst_at)) = (src.modified(), dst.modified())
+        && dst_at >= src_at
+    {
+        return Ok(false);
+    }
+    std::fs::copy(from, to)?;
+    Ok(true)
+}
+
+/// Make `to` hold what `from` holds: copy what changed, drop what the source
+/// no longer has. Returns whether anything changed.
+fn sync_dir(from: &Path, to: &Path) -> std::io::Result<bool> {
     std::fs::create_dir_all(to)?;
+    let mut changed = false;
+    let mut kept = std::collections::HashSet::new();
+
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let target = to.join(entry.file_name());
+        let name = entry.file_name();
+        let target = to.join(&name);
+        kept.insert(name);
         // `file_type` does not follow symlinks, so a link to a directory is
         // copied as the file it points at rather than walked into — which also
         // means a link cycle cannot make this recurse forever.
         if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+            changed |= sync_dir(&entry.path(), &target)?;
         } else {
-            std::fs::copy(entry.path(), &target)?;
+            if target.is_dir() {
+                // The source replaced a directory with a file of the same
+                // name; the stale directory has to go first.
+                std::fs::remove_dir_all(&target)?;
+                changed = true;
+            }
+            changed |= copy_if_changed(&entry.path(), &target)?;
         }
     }
-    Ok(())
+
+    // Anything the source no longer has: this is what makes the mirror a
+    // replacement rather than a merge.
+    for entry in std::fs::read_dir(to)? {
+        let entry = entry?;
+        if kept.contains(&entry.file_name()) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+        changed = true;
+    }
+
+    Ok(changed)
 }
 
 #[cfg(test)]
