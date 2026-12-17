@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionConfigSelectOptions, SessionMode, SessionModeState,
 };
@@ -144,7 +144,7 @@ fn find_select<'a>(
     options: &'a [SessionConfigOption],
     ids: &[&str],
     category: &SessionConfigOptionCategory,
-) -> Option<&'a agent_client_protocol::schema::v1::SessionConfigSelect> {
+) -> Option<&'a agent_client_protocol::v1::schema::SessionConfigSelect> {
     options
         .iter()
         .find_map(|option| {
@@ -164,7 +164,7 @@ fn find_select<'a>(
         })
 }
 
-fn select_from_kind(kind: &SessionConfigKind) -> Option<&agent_client_protocol::schema::v1::SessionConfigSelect> {
+fn select_from_kind(kind: &SessionConfigKind) -> Option<&agent_client_protocol::v1::schema::SessionConfigSelect> {
     match kind {
         SessionConfigKind::Select(select) => Some(select),
         _ => None,
@@ -258,7 +258,7 @@ fn non_empty_or_first(current: String, first: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         SessionConfigOptionCategory, SessionConfigSelectGroup, SessionConfigSelectOption, SessionMode,
     };
     use serde_json::json;

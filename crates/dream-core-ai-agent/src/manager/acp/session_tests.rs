@@ -4,7 +4,7 @@
 //! `super::*` resolves to the `session` module's private scope.
 
 use super::super::legacy_session_model::LegacyModelEntry;
-use agent_client_protocol::schema::v1::{SessionConfigOptionCategory, SessionConfigSelectOption, SessionMode};
+use agent_client_protocol::v1::schema::{SessionConfigOptionCategory, SessionConfigSelectOption, SessionMode};
 
 use super::*;
 
@@ -235,7 +235,7 @@ fn apply_observed_mode_does_not_change_desired() {
 
 #[test]
 fn apply_observed_mode_syncs_advertised_current_without_losing_available() {
-    use agent_client_protocol::schema::v1::SessionMode;
+    use agent_client_protocol::v1::schema::SessionMode;
     let mut session = make_session();
     session.apply_advertised_modes(SessionModeState::new(
         "default",
@@ -886,7 +886,7 @@ fn apply_advertised_config_options_merges_partial_updates_and_keeps_model_reason
             .iter()
             .find(|option| option.id.to_string() == "reasoning_effort")
             .and_then(|option| match &option.kind {
-                agent_client_protocol::schema::v1::SessionConfigKind::Select(select) => {
+                agent_client_protocol::v1::schema::SessionConfigKind::Select(select) => {
                     Some(select.current_value.to_string())
                 }
                 _ => None,
@@ -1295,7 +1295,7 @@ fn startup_model_seed_prevents_opencode_default_model_config_from_remaining_sele
             .config_options()
             .and_then(|options| options.iter().find(|option| option.id.to_string() == "model"))
             .and_then(|option| match &option.kind {
-                agent_client_protocol::schema::v1::SessionConfigKind::Select(select) => {
+                agent_client_protocol::v1::schema::SessionConfigKind::Select(select) => {
                     Some(select.current_value.to_string())
                 }
                 _ => None,

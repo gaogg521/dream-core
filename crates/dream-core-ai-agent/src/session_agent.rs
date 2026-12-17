@@ -3001,7 +3001,7 @@ fn spawn_event_pump(
                     let commands = slash_commands
                         .iter()
                         .map(|c| {
-                            agent_client_protocol::schema::v1::AvailableCommand::new(
+                            agent_client_protocol::v1::schema::AvailableCommand::new(
                                 c.name.clone(),
                                 c.description.clone().unwrap_or_default(),
                             )
@@ -4655,7 +4655,7 @@ mod build_mapping_tests {
     /// other path must not be silently added to it).
     #[test]
     fn initial_cost_seed_reads_the_persisted_usd_cost_only() {
-        use agent_client_protocol::schema::v1::{Cost, UsageUpdate};
+        use agent_client_protocol::v1::schema::{Cost, UsageUpdate};
         let usd = PersistedSessionState {
             context_usage: Some(UsageUpdate::new(12_600, 262_144).cost(Cost::new(6.4294, "USD"))),
             ..Default::default()

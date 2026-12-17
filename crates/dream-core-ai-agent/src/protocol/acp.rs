@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AGENT_METHOD_NAMES, AuthenticateResponse, ClientCapabilities, ClientNotification, ClientRequest,
     ClientSessionCapabilities, CloseSessionResponse, CreateTerminalRequest, CreateTerminalResponse, ExtResponse,
     ForkSessionResponse, Implementation, InitializeRequest, KillTerminalRequest, KillTerminalResponse,
@@ -36,9 +36,11 @@ use agent_client_protocol::schema::v1::{
     TerminalExitStatus, TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest,
     WaitForTerminalExitResponse,
 };
-use agent_client_protocol::{
-    Agent, Client, ConnectionTo, Lines, Responder, UntypedMessage, on_receive_notification, on_receive_request,
-};
+// `ConnectionTo` and `Responder` are version-typed from 5.0 on: the root
+// aliases default to `Raw`, and `.v1()`'s handlers hand out the `V1` ones
+// (verified: agent-client-protocol-5.9.0/src/v1.rs:63).
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, Client, Lines, UntypedMessage, on_receive_notification, on_receive_request};
 use dream_core_common::ErrorChain;
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use tokio::process::{ChildStdin, ChildStdout};
@@ -51,7 +53,7 @@ use crate::protocol::acp_init_budget::InitBudget;
 use crate::protocol::error::AcpError;
 use crate::protocol::events::{self as stream_event, AgentStreamEvent};
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthenticateRequest, CancelNotification, CloseSessionRequest, ExtNotification,
     ExtRequest, ForkSessionRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
     NewSessionRequest, NewSessionResponse, PromptRequest, ResumeSessionRequest, SetSessionConfigOptionRequest,
@@ -667,8 +669,11 @@ async fn run_sdk_background(
     let phase = Arc::new(Mutex::new(AcpConnectionPhase::Starting));
     let phase_for_main = Arc::clone(&phase);
 
+    // `.v1()` is 5.x's version-typed entry point; `.builder()` was the
+    // version-neutral one that 5.0 replaced (verified:
+    // agent-client-protocol-5.9.0/examples/yolo_one_shot_client.rs:46).
     let result = Client
-        .builder()
+        .v1()
         .on_receive_notification(
             {
                 let event_tx = event_tx.clone();

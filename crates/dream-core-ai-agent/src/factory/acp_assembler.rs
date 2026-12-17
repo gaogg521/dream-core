@@ -1,6 +1,6 @@
 use crate::capability::AcpVisionPolicy;
 use crate::shared_kernel::PersistedSessionState;
-use agent_client_protocol::schema::v1::{EnvVariable, McpServer, McpServerStdio, NewSessionRequest};
+use agent_client_protocol::v1::schema::{EnvVariable, McpServer, McpServerStdio, NewSessionRequest};
 use dream_core_api_types::AgentMetadata;
 use dream_core_api_types::{AcpBuildExtra, TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 use dream_core_common::CommandSpec;

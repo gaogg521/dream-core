@@ -1,6 +1,6 @@
 //! Unit tests for partial real ACP config option snapshots and set-path routing.
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionMode, SessionModeState,
 };
 

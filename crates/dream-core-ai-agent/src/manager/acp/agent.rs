@@ -19,7 +19,7 @@ use crate::protocol::send_error::AgentSendError;
 use crate::registry::CatalogSender;
 use crate::shared_kernel::{ConfigKey, ConfigValue, ModeId, ModelId, SessionId as DomainSessionId};
 use crate::types::SendMessageData;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AvailableCommand, CancelNotification, ContentBlock, PromptRequest, SessionConfigOptionCategory, SessionId,
     SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest, UsageUpdate,
 };
@@ -1905,7 +1905,7 @@ mod tests {
     use crate::protocol::error::{AcpError, CloseReason};
     use crate::protocol::events::AgentStreamEvent;
     use crate::shared_kernel::{ConfigKey, ConfigValue, ModeId, SessionId as DomainSessionId};
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         AvailableCommand, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     };
     use dream_core_api_types::{AgentHandshake, AgentMetadata, AgentSource, AgentSourceInfo, BehaviorPolicy};

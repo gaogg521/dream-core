@@ -5,7 +5,7 @@
 //! auth methods) into `AgentHandshake` partials that the registry's
 //! catalog consumer writes to `agent_metadata`.
 
-use agent_client_protocol::schema::v1::{SessionConfigOption, SessionModeState};
+use agent_client_protocol::v1::schema::{SessionConfigOption, SessionModeState};
 use dream_core_api_types::AgentHandshake;
 use dream_core_common::normalize_keys_to_snake_case;
 use serde_json::Value;
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn probe_projection_matches_event_projection() {
         use crate::manager::acp::legacy_session_model::{LegacyModelEntry, LegacySessionModelState};
-        use agent_client_protocol::schema::v1::{SessionMode, SessionModeState};
+        use agent_client_protocol::v1::schema::{SessionMode, SessionModeState};
 
         let modes = SessionModeState::new("code", vec![SessionMode::new("code", "Code")]);
         let models = LegacySessionModelState::new(

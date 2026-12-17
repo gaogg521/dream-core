@@ -9,7 +9,7 @@ use crate::protocol::events::{
 use crate::protocol::send_error::AgentSendError;
 use crate::shared_kernel::SessionId as DomainSessionId;
 use crate::types::SendMessageData;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AudioContent, AuthMethod, ContentBlock, ForkSessionRequest, ImageContent, LoadSessionRequest, PromptRequest,
     PromptResponse, SessionId, StopReason, Usage, UsageUpdate,
 };
@@ -828,7 +828,7 @@ mod tests {
     use crate::protocol::error::AcpError;
     use crate::shared_kernel::SessionId as DomainSessionId;
     use crate::types::SendMessageData;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         AgentCapabilities, ContentBlock, Cost, PromptResponse, Usage, UsageUpdate,
     };
 
@@ -1213,7 +1213,7 @@ mod tests {
         AgentStreamEvent, FinishEventData, StartEventData, TextEventData, ThinkingEventData, TipType,
         ToolCallEventData, ToolCallStatus,
     };
-    use agent_client_protocol::schema::v1::StopReason;
+    use agent_client_protocol::v1::schema::StopReason;
     use dream_core_api_types::{AgentErrorCode, SlashCommandCompletionBehavior, SlashCommandItem};
     use tokio::sync::broadcast;
 

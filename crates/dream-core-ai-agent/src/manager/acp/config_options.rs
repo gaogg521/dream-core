@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionConfigSelectOptions, SessionModeState,
 };
@@ -316,7 +316,7 @@ fn flatten_select_options(options: &SessionConfigSelectOptions) -> Vec<&SessionC
 mod tests {
     use super::super::legacy_session_model::{LegacyModelEntry, LegacySessionModelState};
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionMode, SessionModeState,
     };
 

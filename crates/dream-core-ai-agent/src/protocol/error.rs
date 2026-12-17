@@ -294,10 +294,10 @@ impl AcpError {
     /// `context` carries the session ID or method name for diagnostics.
     pub fn from_sdk(err: SdkError, context: &str) -> Self {
         match err.code {
-            ErrorCode::AuthRequired => AcpError::AuthRequired,
-            ErrorCode::ParseError => AcpError::ProtocolParseError { message: err.message },
-            ErrorCode::InvalidRequest => AcpError::InvalidRequest { message: err.message },
-            ErrorCode::ResourceNotFound => {
+            ErrorCode::AUTH_REQUIRED => AcpError::AuthRequired,
+            ErrorCode::PARSE_ERROR => AcpError::ProtocolParseError { message: err.message },
+            ErrorCode::INVALID_REQUEST => AcpError::InvalidRequest { message: err.message },
+            ErrorCode::RESOURCE_NOT_FOUND => {
                 if let Some(sid) = extract_session_not_found(err.data.as_ref()) {
                     AcpError::SessionNotFound { session_id: sid }
                 } else if extract_resource_not_found(err.data.as_ref()).is_none() && is_session_load_method(context) {
@@ -311,17 +311,17 @@ impl AcpError {
                     }
                 }
             }
-            ErrorCode::MethodNotFound => AcpError::MethodNotFound {
+            ErrorCode::METHOD_NOT_FOUND => AcpError::MethodNotFound {
                 method: context.to_owned(),
             },
-            ErrorCode::InvalidParams => {
+            ErrorCode::INVALID_PARAMS => {
                 if let Some(sid) = extract_session_not_found(err.data.as_ref()) {
                     AcpError::SessionNotFound { session_id: sid }
                 } else {
                     AcpError::InvalidParams { message: err.message }
                 }
             }
-            ErrorCode::InternalError => {
+            ErrorCode::INTERNAL_ERROR => {
                 if let Some(sid) = extract_session_not_found(err.data.as_ref()) {
                     AcpError::SessionNotFound { session_id: sid }
                 } else {
@@ -590,7 +590,9 @@ mod tests {
 
     #[test]
     fn from_sdk_resource_not_found() {
-        let sdk_err = SdkError::resource_not_found(Some("file:///missing.txt".to_owned()));
+        let sdk_err = SdkError::from(agent_client_protocol::v1::schema::Error::resource_not_found(Some(
+            "file:///missing.txt".to_owned(),
+        )));
         let acp = AcpError::from_sdk(sdk_err, "session/new");
         match acp {
             AcpError::ResourceNotFound { resource, .. } => {
@@ -602,7 +604,7 @@ mod tests {
 
     #[test]
     fn from_sdk_session_load_resource_not_found_without_uri_is_session_not_found() {
-        let sdk_err = SdkError::resource_not_found(None);
+        let sdk_err = SdkError::from(agent_client_protocol::v1::schema::Error::resource_not_found(None));
         let acp = AcpError::from_sdk(sdk_err, "session/load");
         match acp {
             AcpError::SessionNotFound { session_id } => assert_eq!(session_id, "session/load"),
@@ -612,7 +614,7 @@ mod tests {
 
     #[test]
     fn from_sdk_prompt_resource_not_found_without_uri_stays_resource_not_found() {
-        let sdk_err = SdkError::resource_not_found(None);
+        let sdk_err = SdkError::from(agent_client_protocol::v1::schema::Error::resource_not_found(None));
         let acp = AcpError::from_sdk(sdk_err, "session/prompt");
         assert!(
             matches!(acp, AcpError::ResourceNotFound { resource: None, .. }),
@@ -871,7 +873,7 @@ mod tests {
 
     #[test]
     fn agent_internal_display_falls_back_when_message_is_sdk_default() {
-        // SDK default for ErrorCode::InternalError is the plain string "Internal error".
+        // SDK default for ErrorCode::INTERNAL_ERROR is the plain string "Internal error".
         // When that's all we have, the user sees nothing useful, so add a hint.
         let err = AcpError::AgentInternal {
             message: "Internal error".into(),

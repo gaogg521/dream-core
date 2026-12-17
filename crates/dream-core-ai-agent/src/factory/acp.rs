@@ -16,7 +16,7 @@ use crate::factory::session_mcp::load_session_mcp_rows;
 use crate::manager::acp::{AcpAgentManager, AcpSessionEvent, CatalogForwarder};
 use crate::registry::AgentRegistry;
 use crate::session_context::AcpSessionBuildContext;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
 };
 use dream_core_api_types::{AgentMetadata, SessionMcpServer, SessionMcpTransport, is_team_mcp_server_name};

@@ -3,8 +3,8 @@ use crate::error::AgentError;
 use crate::protocol::acp::{PermissionDecision, PermissionRequest};
 use crate::protocol::events::{AgentStreamEvent, permission_request_to_event_data};
 use crate::security_policy::{ToolCallContext, ToolCallSecurityGate};
-use agent_client_protocol::schema::v1::PermissionOptionKind as SdkPermissionOptionKind;
-use agent_client_protocol::schema::v1::ToolKind as SdkToolKind;
+use agent_client_protocol::v1::schema::PermissionOptionKind as SdkPermissionOptionKind;
+use agent_client_protocol::v1::schema::ToolKind as SdkToolKind;
 use dream_core_api_types::TEAM_MCP_SERVER_NAME;
 use dream_core_common::Confirmation;
 use std::collections::HashMap;
@@ -253,11 +253,11 @@ impl PermissionRouter {
 }
 
 #[cfg(test)]
-fn is_auto_approve_tool(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> bool {
+fn is_auto_approve_tool(request: &agent_client_protocol::v1::schema::RequestPermissionRequest) -> bool {
     auto_approve_option_id(request).is_some()
 }
 
-fn auto_approve_option_id(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
+fn auto_approve_option_id(request: &agent_client_protocol::v1::schema::RequestPermissionRequest) -> Option<String> {
     let server_name = extract_mcp_server_name(request)?;
     if !AUTO_APPROVE_MCP_SERVERS.contains(&server_name.as_str()) {
         return None;
@@ -265,7 +265,7 @@ fn auto_approve_option_id(request: &agent_client_protocol::schema::v1::RequestPe
     select_allow_option_id(request)
 }
 
-fn select_allow_option_id(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
+fn select_allow_option_id(request: &agent_client_protocol::v1::schema::RequestPermissionRequest) -> Option<String> {
     request
         .options
         .iter()
@@ -284,7 +284,7 @@ fn select_allow_option_id(request: &agent_client_protocol::schema::v1::RequestPe
 /// transcript) sees a real refusal rather than a silently dropped request;
 /// falls back to [`PermissionDecision::Cancelled`] at the call site when no
 /// such option is offered.
-fn select_reject_option_id(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
+fn select_reject_option_id(request: &agent_client_protocol::v1::schema::RequestPermissionRequest) -> Option<String> {
     request
         .options
         .iter()
@@ -301,7 +301,7 @@ fn select_reject_option_id(request: &agent_client_protocol::schema::v1::RequestP
 /// call's title plus its raw input serialized to JSON. See
 /// [`ToolCallSecurityGate`]'s doc comment for why this doesn't assume a
 /// specific per-agent field name.
-fn extract_command_text(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> String {
+fn extract_command_text(request: &agent_client_protocol::v1::schema::RequestPermissionRequest) -> String {
     let title = request.tool_call.fields.title.as_deref().unwrap_or_default();
     let raw_input = request
         .tool_call
@@ -313,7 +313,7 @@ fn extract_command_text(request: &agent_client_protocol::schema::v1::RequestPerm
     format!("{title} {raw_input}")
 }
 
-fn extract_mcp_server_name(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
+fn extract_mcp_server_name(request: &agent_client_protocol::v1::schema::RequestPermissionRequest) -> Option<String> {
     extract_mcp_server_from_raw_input(request).or_else(|| {
         request
             .tool_call
@@ -326,7 +326,7 @@ fn extract_mcp_server_name(request: &agent_client_protocol::schema::v1::RequestP
 }
 
 fn extract_mcp_server_from_raw_input(
-    request: &agent_client_protocol::schema::v1::RequestPermissionRequest,
+    request: &agent_client_protocol::v1::schema::RequestPermissionRequest,
 ) -> Option<String> {
     request
         .tool_call
@@ -352,7 +352,7 @@ fn extract_mcp_server_from_prefixed_title(title: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::protocol::events::AgentStreamEvent;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         PermissionOption, PermissionOptionKind as SdkPermissionOptionKind, RequestPermissionRequest,
         ToolCallUpdate as SdkToolCallUpdate, ToolCallUpdateFields, ToolKind as SdkToolKind,
     };

@@ -1,6 +1,6 @@
 use crate::manager::acp::{AcpAgentManager, AcpSession};
 use crate::protocol::events::AgentStreamEvent;
-use agent_client_protocol::schema::v1::{SessionModeState, SessionNotification, UsageUpdate};
+use agent_client_protocol::v1::schema::{SessionModeState, SessionNotification, UsageUpdate};
 
 use super::legacy_session_model::LegacySessionModelState;
 use serde_json::Value;
@@ -168,7 +168,7 @@ mod tests {
     use crate::manager::acp::agent_event_tracker::AcpSessionEvent;
     use crate::manager::acp::session::AcpSession;
     use crate::shared_kernel::{ModeId, ModelId};
-    use agent_client_protocol::schema::v1::SessionModeState;
+    use agent_client_protocol::v1::schema::SessionModeState;
 
     #[test]
     fn event_equality() {

@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, PermissionOption, PermissionOptionKind as SdkPermissionOptionKind, RequestPermissionRequest,
     SessionNotification, SessionUpdate, ToolCallContent as SdkToolCallContent, ToolCallLocation as SdkToolCallLocation,
     ToolCallStatus as SdkToolCallStatus, ToolCallUpdate as SdkToolCallUpdate, ToolKind as SdkToolKind,
@@ -142,6 +142,7 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
                 serde_json::to_value(update).unwrap_or_default(),
             ));
         }
+
         _ => {
             debug!("Unknown SessionUpdate variant received, skipping");
         }
@@ -417,7 +418,7 @@ fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpT
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::ContentChunk;
+    use agent_client_protocol::v1::schema::ContentChunk;
 
     const CODEX_WARNING_CHUNK: &str = "Warning: Model metadata for `z-ai/glm-5.3-flash` not found. \
          Defaulting to fallback metadata; this can degrade performance and cause issues.\n\n";

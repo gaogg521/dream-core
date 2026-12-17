@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v1::AvailableCommand;
+use agent_client_protocol::v1::schema::AvailableCommand;
 use serde::{Deserialize, Serialize};
 
 /// Data for the `AgentStatus` event.
