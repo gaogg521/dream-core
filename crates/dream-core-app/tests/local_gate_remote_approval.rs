@@ -331,12 +331,21 @@ async fn the_conversation_is_told_it_is_waiting_and_then_how_it_ended() {
 
     let pending = events.try_recv().expect("a pending event must be broadcast");
     assert_eq!(pending.name, "conversation.approvalPending");
+    // Broadcasting is not delivering: the websocket bridge drops any event
+    // that carries neither a `user_id` nor a place on its short global
+    // whitelist, so an event without this reaches no browser at all. Both of
+    // these notices shipped without it and could never have been seen.
+    assert_eq!(
+        pending.data["user_id"], "member-1",
+        "an event without user_id is dropped by the websocket bridge"
+    );
     assert_eq!(pending.data["conversationId"], "conv-9");
     assert_eq!(pending.data["command"], "Get-ChildItem");
     assert!(pending.data["expiresAtMs"].is_i64());
 
     let resolved = events.try_recv().expect("a resolved event must follow");
     assert_eq!(resolved.name, "conversation.approvalResolved");
+    assert_eq!(resolved.data["user_id"], "member-1");
     assert_eq!(resolved.data["conversationId"], "conv-9");
     assert_eq!(resolved.data["outcome"], "approved");
 }

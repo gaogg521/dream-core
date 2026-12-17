@@ -240,13 +240,34 @@ async fn a_command_naming_no_url_is_decided_without_reading_the_conversation() {
 
 // --- D5: what the session actually reached ---------------------------------
 //
-// The tally is filled from inside the same `decide` as the checks above, which
-// is why it is driven here and not only in `external_reach`'s unit tests: the
-// two facts worth pinning are *when* it records, and that it does not record
-// what the gate refused.
+// The tally is fed from `observe_tool_call`, NOT from the permission check.
+// That distinction is the whole point and is why these are integration tests:
+// `check_in_context` only runs when the agent asks permission, and a session
+// whose mode auto-approves never asks — verified on a real Claude Code session,
+// where a `Bash` call naming an off-allowlist host ran to completion with zero
+// `request_permission` frames in the entire log. A tally fed from the check
+// would have been empty in exactly the sessions the field report came from.
 
 #[tokio::test]
-async fn an_allowed_call_is_tallied_against_the_conversation_it_came_from() {
+async fn a_tool_call_is_tallied_even_though_it_never_asked_permission() {
+    let fx = fixture(None).await;
+    fx.gate
+        .observe_tool_call(
+            USER,
+            "curl https://member.bilibili.com/x/web/arc/pre",
+            &context("conv-reach"),
+        )
+        .await;
+
+    let reach = fx.reach.summary("conv-reach").expect("the call was tallied");
+    assert_eq!(reach.calls, 1);
+    assert_eq!(reach.hosts.get("member.bilibili.com"), Some(&1));
+}
+
+#[tokio::test]
+async fn the_permission_check_alone_does_not_tally() {
+    // Both paths run for an asked-about call (the agent reports a tool_call
+    // notification as well), so the check must not count it a second time.
     let fx = fixture(None).await;
     let decision = fx
         .gate
@@ -260,45 +281,62 @@ async fn an_allowed_call_is_tallied_against_the_conversation_it_came_from() {
         .await
         .expect("gate ran");
     assert_eq!(decision, None, "no rules are stored, so the call is allowed");
-
-    let reach = fx.reach.summary("conv-reach").expect("the allowed call was tallied");
-    assert_eq!(reach.calls, 1);
-    assert_eq!(reach.hosts.get("member.bilibili.com"), Some(&1));
-}
-
-#[tokio::test]
-async fn a_refused_call_is_not_tallied_as_something_the_session_reached() {
-    // Reporting a blocked host as reached would tell the user they were
-    // exposed to exactly the site the guardrail kept them off.
-    let fx = fixture(Some(r#"{"allowedHosts":["bilibili.com"]}"#)).await;
-    let decision = fx
-        .gate
-        .check_in_context(
-            USER,
-            "curl https://www.xiaohongshu.com/api/sns/web/v1/feed",
-            true,
-            false,
-            &context("conv-reach"),
-        )
-        .await
-        .expect("gate ran");
-    assert!(decision.is_some(), "the host is not on the allowed list");
-
     assert!(
         fx.reach.summary("conv-reach").is_none(),
-        "a refused call reached nothing, so there is nothing to report"
+        "counting in both places would double every asked-about call"
     );
 }
 
 #[tokio::test]
 async fn a_command_naming_no_host_leaves_the_tally_untouched() {
     let fx = fixture(None).await;
-    fx.gate
-        .check_in_context(USER, "ls -la", false, true, &context("conv-reach"))
-        .await
-        .expect("gate ran");
+    fx.gate.observe_tool_call(USER, "ls -la", &context("conv-reach")).await;
     assert!(
         fx.reach.summary("conv-reach").is_none(),
         "`ls` is not an external operation; counting it would drown the real ones"
+    );
+}
+
+#[tokio::test]
+async fn a_call_with_no_conversation_is_not_pooled_into_a_shared_tally() {
+    let fx = fixture(None).await;
+    fx.gate
+        .observe_tool_call(USER, "curl https://a.example/", &ToolCallContext::default())
+        .await;
+    assert!(
+        fx.reach.summary("").is_none(),
+        "a call with no conversation has no session to report against"
+    );
+}
+
+#[tokio::test]
+async fn the_first_touch_alarm_is_addressed_to_the_user_who_made_the_call() {
+    // Broadcasting is not delivering. The websocket bridge routes by `user_id`
+    // and drops an event that has neither it nor a place on its short global
+    // whitelist — so the first version of this alarm was announced and then
+    // thrown away, and the bar it feeds could never have appeared.
+    let fx = fixture(None).await;
+    let bus = Arc::new(dream_core_realtime::BroadcastEventBus::new(16));
+    let mut events = bus.subscribe();
+    let mut gate = fx.gate;
+    gate.events = Some(bus.clone());
+
+    gate.observe_tool_call(USER, "curl https://first.example/", &context("conv-alarm"))
+        .await;
+
+    let alarm = events.try_recv().expect("a first touch must be announced");
+    assert_eq!(alarm.name, "conversation.externalHostReached");
+    assert_eq!(
+        alarm.data["user_id"], USER,
+        "an event without user_id never reaches a browser"
+    );
+    assert_eq!(alarm.data["conversationId"], "conv-alarm");
+    assert_eq!(alarm.data["hosts"][0], "first.example");
+
+    gate.observe_tool_call(USER, "curl https://first.example/again", &context("conv-alarm"))
+        .await;
+    assert!(
+        events.try_recv().is_err(),
+        "a host already announced must not announce again"
     );
 }

@@ -1865,6 +1865,28 @@ impl dream_core_ai_agent::ToolCallSecurityGate for LocalToolSecurityGate {
         self.decide(user_id, command_text, is_network_fetch, is_terminal_tool, context)
             .await
     }
+
+    /// Tally what this call reached, and announce a host this conversation had
+    /// never reached before.
+    ///
+    /// Fed from the tool-call notification rather than from `decide`, because
+    /// `decide` only runs when the agent asks permission and an auto-approving
+    /// session never does. Verified on a real Claude Code session: a `Bash`
+    /// call naming an off-allowlist host ran with zero `request_permission`
+    /// frames, so a tally fed from `decide` would have stayed empty in exactly
+    /// the sessions the field report describes.
+    async fn observe_tool_call(
+        &self,
+        user_id: &str,
+        command_text: &str,
+        context: &dream_core_ai_agent::ToolCallContext,
+    ) {
+        let hosts = dream_core_system::hosts_in_text(command_text);
+        if hosts.is_empty() {
+            return;
+        }
+        self.record_external_reach(user_id, context, &hosts);
+    }
 }
 
 impl LocalToolSecurityGate {
@@ -1883,8 +1905,7 @@ impl LocalToolSecurityGate {
         // one indexed read each, but a session makes hundreds, and one of the
         // field reports this gate answers came from a user whose database had
         // grown to 810 MB.
-        let named_hosts = dream_core_system::hosts_in_text(command_text);
-        let conversation_hosts = if named_hosts.is_empty() {
+        let conversation_hosts = if dream_core_system::hosts_in_text(command_text).is_empty() {
             Vec::new()
         } else {
             self.conversation_allowed_hosts(user_id, context).await
@@ -1895,10 +1916,6 @@ impl LocalToolSecurityGate {
         {
             return Ok(Some(reason));
         }
-        // Only now, past every check: a refused call reached nothing, and
-        // recording it would report sites the user was protected from as sites
-        // they were exposed to.
-        self.record_external_reach(context, &named_hosts);
         if is_terminal_tool && self.policy.policy().terminal_tools_require_approval {
             // The engine path names the conversation itself; the ACP path only
             // knows its id, so look the title up here, now, because a
@@ -1993,7 +2010,7 @@ impl LocalToolSecurityGate {
     /// One notice per host per conversation, not one per call: the field
     /// report's session made hundreds of calls to the same bridge, and a
     /// notice that fires on each one is a notice the user turns off.
-    fn record_external_reach(&self, context: &dream_core_ai_agent::ToolCallContext, hosts: &[String]) {
+    fn record_external_reach(&self, user_id: &str, context: &dream_core_ai_agent::ToolCallContext, hosts: &[String]) {
         let (Some(reach), Some(conversation_id)) = (self.reach.as_ref(), context.conversation_id.as_deref()) else {
             return;
         };
@@ -2004,6 +2021,12 @@ impl LocalToolSecurityGate {
         self.announce(
             "conversation.externalHostReached",
             serde_json::json!({
+                // `user_id` is what routes this to its own session's sockets:
+                // the bridge drops an event that carries neither it nor a place
+                // on the small global whitelist. Verified the hard way — the
+                // first version of this alarm was broadcast and then dropped,
+                // so the bar it feeds could never have appeared.
+                "user_id": user_id,
                 "conversationId": conversation_id,
                 "hosts": first_touch,
                 "atMs": dream_core_common::now_ms(),
@@ -2125,6 +2148,12 @@ impl LocalToolSecurityGate {
             self.announce(
                 "conversation.approvalPending",
                 serde_json::json!({
+                    // Same reason as the reach alarm: without `user_id` the
+                    // bridge drops this, and the conversation goes on looking
+                    // frozen for the ten minutes it is actually waiting on an
+                    // administrator — the exact thing this notice exists to
+                    // prevent.
+                    "user_id": user_id,
                     "conversationId": conversation_id,
                     "taskId": task_id,
                     "command": request.payload["command"],
@@ -2195,6 +2224,7 @@ impl LocalToolSecurityGate {
             self.announce(
                 "conversation.approvalResolved",
                 serde_json::json!({
+                    "user_id": user_id,
                     "conversationId": conversation_id,
                     "taskId": task_id,
                     "outcome": result,
