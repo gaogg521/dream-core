@@ -28,13 +28,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AGENT_METHOD_NAMES, AuthenticateResponse, ClientCapabilities, ClientNotification, ClientRequest,
-    ClientSessionCapabilities, CloseSessionResponse, CreateTerminalRequest, CreateTerminalResponse, ExtResponse,
-    ForkSessionResponse, Implementation, InitializeRequest, KillTerminalRequest, KillTerminalResponse,
-    LoadSessionResponse, PromptResponse, ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionResponse, SelectedPermissionOutcome,
-    SessionConfigOptionsCapabilities, SessionNotification, SetSessionConfigOptionResponse, SetSessionModeResponse,
-    TerminalExitStatus, TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest,
-    WaitForTerminalExitResponse,
+    ClientSessionCapabilities, CloseSessionResponse, CompactionCapabilities, CreateTerminalRequest,
+    CreateTerminalResponse, ExtResponse, ForkSessionResponse, Implementation, InitializeRequest, KillTerminalRequest,
+    KillTerminalResponse, LoadSessionResponse, PromptResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, ResumeSessionResponse,
+    SelectedPermissionOutcome, SessionConfigOptionsCapabilities, SessionNotification, SetSessionConfigOptionResponse,
+    SetSessionModeResponse, TerminalExitStatus, TerminalOutputRequest, TerminalOutputResponse,
+    WaitForTerminalExitRequest, WaitForTerminalExitResponse,
 };
 // `ConnectionTo` and `Responder` are version-typed from 5.0 on: the root
 // aliases default to `Raw`, and `.v1()`'s handlers hand out the `V1` ones
@@ -103,9 +103,26 @@ fn build_initialize_request() -> InitializeRequest {
     // - session.config_options: we already consume `config_option_update`
     //   and render the options UI; declaring it stops strictly-capability-
     //   gated agents from withholding their config options.
+    // - session.compaction: the ONLY way to be told what a compaction actually
+    //   summarised. Without it the bundled claude adapter falls back to a
+    //   synthetic `Compact conversation` tool call whose `rawOutput` carries the
+    //   trigger, token counts and duration — and no summary at all; `summary`
+    //   is sent on exactly one branch, the one gated on this capability
+    //   (verified: claude-agent-acp 0.115.0 dist/context-compaction.js:300-313
+    //   `presentation === "compaction_update"`, against
+    //   dist/tool-calls/reporters/compaction.js, which has no summary field).
+    //   A member could see that a compaction happened and never what it decided
+    //   his session was about — which is how three days of work drifted onto
+    //   platforms the session was told to stay off, with nothing to point at
+    //   afterwards.
+    //
+    //   Declaring it also REPLACES that tool call: the two presentations are
+    //   either/or, so the compaction card must be rendered from
+    //   `compaction_update` or it disappears from the transcript.
     // fs stays undeclared (P2).
     let mut session_caps = ClientSessionCapabilities::default();
     session_caps.config_options = Some(SessionConfigOptionsCapabilities::default());
+    session_caps.compaction = Some(CompactionCapabilities::new());
     let mut caps = ClientCapabilities::default();
     caps.terminal = true;
     caps.session = Some(session_caps);

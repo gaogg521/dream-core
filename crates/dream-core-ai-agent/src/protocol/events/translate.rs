@@ -1,6 +1,7 @@
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PermissionOption, PermissionOptionKind as SdkPermissionOptionKind, RequestPermissionRequest,
-    SessionNotification, SessionUpdate, ToolCallContent as SdkToolCallContent, ToolCallLocation as SdkToolCallLocation,
+    CompactionStatus, CompactionUpdate, ContentBlock, PermissionOption,
+    PermissionOptionKind as SdkPermissionOptionKind, RequestPermissionRequest, SessionNotification, SessionUpdate,
+    ToolCallContent as SdkToolCallContent, ToolCallLocation as SdkToolCallLocation,
     ToolCallStatus as SdkToolCallStatus, ToolCallUpdate as SdkToolCallUpdate, ToolKind as SdkToolKind,
 };
 use tracing::{debug, info};
@@ -141,6 +142,53 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
             events.push(AgentStreamEvent::AcpContextUsage(
                 serde_json::to_value(update).unwrap_or_default(),
             ));
+        }
+
+        // Rendered as the same card the agent used to send itself: before we
+        // advertised `session.compaction`, the adapter reported a compaction as
+        // a synthetic `Compact conversation` tool call with kind `think`
+        // (verified: claude-agent-acp 0.115.0
+        // dist/tool-calls/reporters/compaction.js). Declaring the capability
+        // replaces that report with `compaction_update`, so translating it back
+        // into the same shape keeps the card — and fills in the one thing that
+        // report never carried: what the compaction actually summarised.
+        //
+        // `summary` has patch semantics: omitted leaves the stored summary
+        // unchanged, `null` and `[]` both clear it (verified:
+        // agent-client-protocol-schema-1.25.0/src/v1/client.rs:805-812). So
+        // `content` is only set when this update actually carries summary text;
+        // a status-only update must not be read as "the summary is gone".
+        SessionUpdate::CompactionUpdate(update) => {
+            let summary = compaction_summary_text(update);
+            let first = !matches!(update.status, CompactionStatus::InProgress);
+            events.push(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
+                session_id,
+                update: AcpToolCallUpdateData {
+                    session_update: if first {
+                        AcpToolCallSessionUpdateKind::ToolCallUpdate
+                    } else {
+                        AcpToolCallSessionUpdateKind::ToolCall
+                    },
+                    tool_call_id: update.compaction_id.to_string(),
+                    status: Some(map_compaction_status(&update.status)),
+                    title: Some(COMPACTION_TITLE.to_owned()),
+                    // `Think` maps to `Execute` for every other tool call, so
+                    // the compaction card keeps the same kind it always had.
+                    kind: Some(AcpToolCallKind::Execute),
+                    raw_input: None,
+                    raw_output: None,
+                    content: summary.map(|text| {
+                        vec![AcpToolCallContentItem::Content {
+                            content: AcpToolCallTextBlock {
+                                block_type: AcpToolCallTextBlockType::Text,
+                                text,
+                            },
+                        }]
+                    }),
+                    locations: None,
+                },
+                meta: None,
+            }));
         }
 
         _ => {
@@ -324,6 +372,45 @@ fn normalize_raw_output_status(raw_output: &mut Option<serde_json::Value>, statu
     obj.insert("status".to_owned(), serde_json::Value::String("completed".to_owned()));
 }
 
+/// Title of the compaction card, matching the one the adapter sends on the
+/// tool-call presentation (verified: claude-agent-acp 0.115.0
+/// `dist/tool-calls/reporters/compaction.js` `const TITLE`).
+const COMPACTION_TITLE: &str = "Compact conversation";
+
+/// The summary text this update carries, or `None` when it carries none.
+///
+/// `None` covers both "omitted" (leave what is stored alone) and "cleared":
+/// neither should overwrite a card that already shows a summary with an empty
+/// one, and a cleared summary has no text to show either way.
+fn compaction_summary_text(update: &CompactionUpdate) -> Option<String> {
+    // `Option<Option<&T>>`: the outer layer is "was the field present at all",
+    // the inner one "was it JSON null" (verified:
+    // agent-client-protocol-schema-1.25.0/src/serde_util.rs:669). Both absent
+    // and null mean this update carries no summary text to show.
+    let blocks = update.summary.as_opt_ref().flatten()?;
+    let text = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// A compaction's status in the tool-call vocabulary. `Cancelled` has no
+/// counterpart there — ACP's `ToolCallStatus` never had one — and reads as
+/// `Failed` rather than as a silently completed compaction.
+fn map_compaction_status(status: &CompactionStatus) -> AcpToolCallStatus {
+    match status {
+        CompactionStatus::InProgress => AcpToolCallStatus::InProgress,
+        CompactionStatus::Completed => AcpToolCallStatus::Completed,
+        CompactionStatus::Failed | CompactionStatus::Cancelled => AcpToolCallStatus::Failed,
+        _ => AcpToolCallStatus::Completed,
+    }
+}
+
 fn map_sdk_tool_kind(kind: &SdkToolKind) -> AcpToolCallKind {
     match kind {
         SdkToolKind::Read | SdkToolKind::Search => AcpToolCallKind::Read,
@@ -418,6 +505,7 @@ fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpT
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::schema::MaybeUndefined;
     use agent_client_protocol::v1::schema::ContentChunk;
 
     const CODEX_WARNING_CHUNK: &str = "Warning: Model metadata for `z-ai/glm-5.3-flash` not found. \
@@ -459,5 +547,84 @@ mod tests {
         let empty_slug = "Warning: Model metadata for `` not found. \
              Defaulting to fallback metadata; this can degrade performance and cause issues.";
         assert_eq!(codex_fallback_metadata_warning_model(empty_slug), None);
+    }
+
+    // --- context compaction (C3) ----------------------------------------
+    //
+    // These pin the two things that make the card trustworthy: a status-only
+    // update must not read as "the summary is gone", and a cancelled
+    // compaction must not read as a completed one.
+
+    fn compaction(update: CompactionUpdate) -> SessionNotification {
+        SessionNotification::new("sess-1", SessionUpdate::CompactionUpdate(update))
+    }
+
+    fn compaction_card(notification: &SessionNotification) -> AcpToolCallUpdateData {
+        let events = session_notification_to_events(notification);
+        match events.into_iter().next() {
+            Some(AgentStreamEvent::AcpToolCall(data)) => data.update,
+            other => panic!("expected a tool-call card, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_completed_compaction_carries_its_summary_as_the_card_content() {
+        let mut update = CompactionUpdate::new("cmp-1", CompactionStatus::Completed);
+        update.summary = MaybeUndefined::Value(vec![ContentBlock::from("Only ever post to bilibili.")]);
+
+        let card = compaction_card(&compaction(update));
+        assert_eq!(card.title.as_deref(), Some("Compact conversation"));
+        let content = card.content.expect("a completed compaction with a summary shows it");
+        match &content[0] {
+            AcpToolCallContentItem::Content { content } => {
+                assert_eq!(content.text, "Only ever post to bilibili.");
+            }
+            other => panic!("expected text content, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_status_only_update_carries_no_content_rather_than_empty_content() {
+        // `summary` omitted means "leave what you have"; sending empty content
+        // would blank a card that is already showing the summary.
+        let update = CompactionUpdate::new("cmp-1", CompactionStatus::InProgress);
+        assert!(compaction_card(&compaction(update)).content.is_none());
+    }
+
+    #[test]
+    fn a_cleared_summary_is_not_reported_as_text() {
+        let mut update = CompactionUpdate::new("cmp-1", CompactionStatus::Completed);
+        update.summary = MaybeUndefined::Null;
+        assert!(compaction_card(&compaction(update)).content.is_none());
+
+        let mut emptied = CompactionUpdate::new("cmp-2", CompactionStatus::Completed);
+        emptied.summary = MaybeUndefined::Value(Vec::new());
+        assert!(compaction_card(&compaction(emptied)).content.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_compaction_does_not_read_as_a_completed_one() {
+        let update = CompactionUpdate::new("cmp-1", CompactionStatus::Cancelled);
+        let card = compaction_card(&compaction(update));
+        assert!(
+            matches!(card.status, Some(AcpToolCallStatus::Failed)),
+            "a compaction that never finished must not show as finished: {:?}",
+            card.status
+        );
+    }
+
+    #[test]
+    fn an_in_progress_compaction_opens_the_card_and_a_terminal_one_updates_it() {
+        let opening = compaction_card(&compaction(CompactionUpdate::new(
+            "cmp-1",
+            CompactionStatus::InProgress,
+        )));
+        assert!(matches!(opening.session_update, AcpToolCallSessionUpdateKind::ToolCall));
+
+        let closing = compaction_card(&compaction(CompactionUpdate::new("cmp-1", CompactionStatus::Completed)));
+        assert!(matches!(
+            closing.session_update,
+            AcpToolCallSessionUpdateKind::ToolCallUpdate
+        ));
     }
 }
