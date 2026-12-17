@@ -66,6 +66,18 @@ impl PermissionRouter {
     /// `runtime` is shared with the parent manager so permission
     /// arrivals count as activity (preventing idle timeouts) via
     /// `runtime.bump_activity()`.
+    /// The gate, for callers that must report a tool call this router never
+    /// saw. The router only hears about calls the agent asked permission for;
+    /// a session whose mode auto-approves sends no permission request at all,
+    /// so the tally and the alarm have to be fed from the notification path.
+    pub(super) fn security_gate(&self) -> Option<&Arc<dyn ToolCallSecurityGate>> {
+        self.tool_call_security_gate.as_ref()
+    }
+
+    pub(super) fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
     pub fn start(self: &Arc<Self>, runtime: AgentRuntime) {
         let this = Arc::clone(self);
 

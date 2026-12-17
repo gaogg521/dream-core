@@ -70,6 +70,26 @@ pub trait ToolCallSecurityGate: Send + Sync {
         self.check(user_id, command_text, is_network_fetch, is_terminal_tool)
             .await
     }
+
+    /// A tool call the agent actually made, reported whether or not it asked
+    /// permission first.
+    ///
+    /// The `check` methods above are reached only through
+    /// `session/request_permission`. An agent whose session mode auto-approves
+    /// never sends one — verified on a real Claude Code session: a `Bash` call
+    /// naming a host outside the machine's allowlist ran to completion with
+    /// zero `request_permission` frames in the whole log. So anything that has
+    /// to see *every* call rather than every *asked-about* call — a tally, an
+    /// alarm — must be told here instead.
+    ///
+    /// This cannot refuse anything: by the time a `tool_call` notification
+    /// arrives the call is already running. Blocking still requires the
+    /// permission path, and that limit is the agent's to decide, not ours.
+    ///
+    /// `failed` calls are not reported: a call the gate itself refused comes
+    /// back failed, and counting it would tell the member they reached exactly
+    /// the site they were protected from.
+    async fn observe_tool_call(&self, _user_id: &str, _command_text: &str, _context: &ToolCallContext) {}
 }
 
 /// What the engine knows about a tool call beyond its flattened text.

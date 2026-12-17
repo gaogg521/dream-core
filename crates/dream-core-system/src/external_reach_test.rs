@@ -151,3 +151,30 @@ fn forgetting_a_conversation_clears_it_and_lets_its_hosts_announce_again() {
         "after the user clears the tally the next touch is a first touch again"
     );
 }
+
+#[test]
+fn one_call_naming_a_host_twice_counts_it_once() {
+    // A Bash tool call carries its command in both the title and the raw
+    // input, so the flattened text names the same URL twice. Counting that as
+    // two touches was wrong on the ledger's own terms — the count is "how many
+    // calls named it" — and it showed up as `calls: 1, hosts: {x: 2}` on a
+    // real session before this was fixed.
+    let ledger = ExternalReachLedger::new();
+    let announced = ledger.record("conv", &hosts(&["a.example", "a.example"]));
+
+    assert_eq!(announced, vec!["a.example".to_owned()], "one notice, not two");
+    let reach = ledger.summary("conv").expect("recorded");
+    assert_eq!(reach.calls, 1);
+    assert_eq!(reach.hosts.get("a.example"), Some(&1));
+}
+
+#[test]
+fn two_hosts_in_one_call_are_both_counted() {
+    let ledger = ExternalReachLedger::new();
+    let announced = ledger.record("conv", &hosts(&["a.example", "b.example", "a.example"]));
+
+    assert_eq!(announced.len(), 2, "de-duplication must not drop a genuinely new host");
+    let reach = ledger.summary("conv").expect("recorded");
+    assert_eq!(reach.hosts.get("a.example"), Some(&1));
+    assert_eq!(reach.hosts.get("b.example"), Some(&1));
+}

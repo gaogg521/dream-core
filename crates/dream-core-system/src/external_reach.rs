@@ -103,9 +103,14 @@ impl ExternalReachLedger {
         entry.reach.calls = entry.reach.calls.saturating_add(1);
 
         let mut first_touch = Vec::new();
+        // One call naming a host twice is still one call that named it: the
+        // count answers "how many calls named this host", so a command whose
+        // text repeats the URL — a Bash call carries it in both its title and
+        // its raw input — must not read as two separate touches.
+        let mut seen_in_this_call = std::collections::HashSet::new();
         for host in hosts {
             let host = host.trim().trim_end_matches('.').to_lowercase();
-            if host.is_empty() {
+            if host.is_empty() || !seen_in_this_call.insert(host.clone()) {
                 continue;
             }
             match entry.reach.hosts.get_mut(&host) {

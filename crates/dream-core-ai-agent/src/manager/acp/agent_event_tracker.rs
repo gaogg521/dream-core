@@ -131,6 +131,14 @@ impl AcpAgentManager {
                     self.commit_session_changes(&mut s).await;
                 }
             }
+            // Every tool call the agent made, asked-about or not. The gate's
+            // own hook sits on `session/request_permission`, which an
+            // auto-approving session never sends — so the external-reach tally
+            // and its first-touch alarm would be silently inert in exactly the
+            // sessions the field report came from.
+            AgentStreamEvent::AcpToolCall(data) => {
+                self.report_tool_call_to_gate(data).await;
+            }
             AgentStreamEvent::AcpContextUsage(value) => {
                 if let Ok(update) = serde_json::from_value::<UsageUpdate>(value.clone()) {
                     let mut s = self.session.write().await;
@@ -145,6 +153,46 @@ impl AcpAgentManager {
             }
             _ => {}
         }
+    }
+
+    /// Tell the gate about a tool call, so whatever must see every call — the
+    /// external-reach tally, its first-touch alarm — is fed even when the
+    /// session never asks permission.
+    ///
+    /// Skips `failed` calls. A call the gate itself refused comes back failed,
+    /// and reporting it would tell the member they reached exactly the site
+    /// the guardrail kept them off. The cost is that a call which failed for
+    /// its own reasons (a dead host, a bad flag) is not counted either — an
+    /// undercount, which is the right way to be wrong here.
+    async fn report_tool_call_to_gate(&self, data: &crate::protocol::events::AcpToolCallEventData) {
+        let Some(gate) = self.permission_router.security_gate() else {
+            return;
+        };
+        if matches!(
+            data.update.status,
+            Some(crate::protocol::events::AcpToolCallStatus::Failed)
+        ) {
+            return;
+        }
+        // The same text the permission path would flatten: a Bash call carries
+        // its command in the title, and `raw_input` holds whatever else the
+        // agent sent.
+        let mut command_text = data.update.title.clone().unwrap_or_default();
+        if let Some(raw_input) = data.update.raw_input.as_ref() {
+            command_text.push(' ');
+            command_text.push_str(&raw_input.to_string());
+        }
+        if command_text.trim().is_empty() {
+            return;
+        }
+        let context = crate::security_policy::ToolCallContext {
+            conversation_id: Some(self.runtime.conversation_id().to_owned()),
+            conversation_title: None,
+            tool_name: data.update.title.clone(),
+            tool_input: data.update.raw_input.clone(),
+        };
+        gate.observe_tool_call(self.permission_router.user_id(), &command_text, &context)
+            .await;
     }
 
     /// Start the permission handler loop. Must be called after the manager
