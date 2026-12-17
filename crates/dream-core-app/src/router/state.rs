@@ -556,6 +556,7 @@ pub fn build_system_state(services: &AppServices) -> SystemRouterState {
         content_inspection: services.content_inspection.clone(),
         enterprise_upstream: services.enterprise_upstream.clone(),
         tool_security: services.tool_security.clone(),
+        external_reach: services.external_reach.clone(),
         team_memory: services.team_memory.clone(),
         send_policy: services.send_policy.clone(),
     }

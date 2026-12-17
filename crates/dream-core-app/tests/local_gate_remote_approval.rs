@@ -89,6 +89,7 @@ fn gate(upstream: Arc<EnterpriseUpstreamService>) -> dream_core_app::LocalToolSe
         // which is what these cases assume — they are about the company's
         // approval dimension, not the machine's own rules.
         preferences: None,
+        reach: None,
     }
 }
 

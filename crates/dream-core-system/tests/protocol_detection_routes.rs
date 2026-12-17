@@ -54,6 +54,7 @@ fn build_state(db: &dream_core_db::Database) -> SystemRouterState {
         ),
         content_inspection: std::sync::Arc::new(dream_core_system::ContentInspectionService::new()),
         tool_security: std::sync::Arc::new(dream_core_system::ToolSecurityService::new()),
+        external_reach: std::sync::Arc::new(dream_core_system::ExternalReachLedger::new()),
         team_memory: std::sync::Arc::new(dream_core_system::TeamMemoryService::new()),
         enterprise_upstream: std::sync::Arc::new(dream_core_system::EnterpriseUpstreamService::new()),
         send_policy: std::sync::Arc::new(dream_core_system::SendPolicyService::new()),

@@ -1818,6 +1818,11 @@ pub struct LocalToolSecurityGate {
     /// loads them through here — a guardrail that only starts working after
     /// something else happens to write it would be worse than none.
     pub preferences: Option<std::sync::Arc<dyn dream_core_db::IClientPreferenceRepository>>,
+    /// Tallies the hosts each conversation's allowed tool calls reached, so a
+    /// session can say what it touched and announce the first touch of a host
+    /// it has never reached before. The allowlist above answers "can it"; this
+    /// answers "did it, and does the user know". `None` where nothing reads it.
+    pub reach: Option<std::sync::Arc<dream_core_system::ExternalReachLedger>>,
 }
 
 /// Mirrors `dream_domain_workflow::TERMINAL_APPROVAL_TIMEOUT_MS` (not
@@ -1878,7 +1883,8 @@ impl LocalToolSecurityGate {
         // one indexed read each, but a session makes hundreds, and one of the
         // field reports this gate answers came from a user whose database had
         // grown to 810 MB.
-        let conversation_hosts = if dream_core_system::hosts_in_text(command_text).is_empty() {
+        let named_hosts = dream_core_system::hosts_in_text(command_text);
+        let conversation_hosts = if named_hosts.is_empty() {
             Vec::new()
         } else {
             self.conversation_allowed_hosts(user_id, context).await
@@ -1889,6 +1895,10 @@ impl LocalToolSecurityGate {
         {
             return Ok(Some(reason));
         }
+        // Only now, past every check: a refused call reached nothing, and
+        // recording it would report sites the user was protected from as sites
+        // they were exposed to.
+        self.record_external_reach(context, &named_hosts);
         if is_terminal_tool && self.policy.policy().terminal_tools_require_approval {
             // The engine path names the conversation itself; the ACP path only
             // knows its id, so look the title up here, now, because a
@@ -1975,6 +1985,30 @@ impl LocalToolSecurityGate {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Tally the hosts this allowed call named, and announce the ones this
+    /// conversation had never reached before.
+    ///
+    /// One notice per host per conversation, not one per call: the field
+    /// report's session made hundreds of calls to the same bridge, and a
+    /// notice that fires on each one is a notice the user turns off.
+    fn record_external_reach(&self, context: &dream_core_ai_agent::ToolCallContext, hosts: &[String]) {
+        let (Some(reach), Some(conversation_id)) = (self.reach.as_ref(), context.conversation_id.as_deref()) else {
+            return;
+        };
+        let first_touch = reach.record(conversation_id, hosts);
+        if first_touch.is_empty() {
+            return;
+        }
+        self.announce(
+            "conversation.externalHostReached",
+            serde_json::json!({
+                "conversationId": conversation_id,
+                "hosts": first_touch,
+                "atMs": dream_core_common::now_ms(),
+            }),
+        );
     }
 
     fn announce(&self, name: &str, payload: serde_json::Value) {

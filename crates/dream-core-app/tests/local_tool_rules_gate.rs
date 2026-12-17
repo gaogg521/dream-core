@@ -21,13 +21,14 @@ use dream_core_db::{
     IClientPreferenceRepository, IConversationRepository, SqliteClientPreferenceRepository,
     SqliteConversationRepository, init_database_memory,
 };
-use dream_core_system::{EnterpriseUpstreamService, LOCAL_TOOL_POLICY_KEY, ToolSecurityService};
+use dream_core_system::{EnterpriseUpstreamService, ExternalReachLedger, LOCAL_TOOL_POLICY_KEY, ToolSecurityService};
 
 const USER: &str = "system_default_user";
 
 struct Fixture {
     gate: dream_core_app::LocalToolSecurityGate,
     conversations: Arc<dyn IConversationRepository>,
+    reach: Arc<ExternalReachLedger>,
     _db: dream_core_db::Database,
 }
 
@@ -48,16 +49,19 @@ async fn fixture(stored_policy: Option<&str>) -> Fixture {
             .expect("store the policy");
     }
 
+    let reach = Arc::new(ExternalReachLedger::new());
     let gate = dream_core_app::LocalToolSecurityGate {
         policy: Arc::new(ToolSecurityService::new()),
         upstream: Arc::new(EnterpriseUpstreamService::new()),
         events: None,
         conversations: Some(conversations.clone()),
         preferences: Some(preferences),
+        reach: Some(reach.clone()),
     };
     Fixture {
         gate,
         conversations,
+        reach,
         _db: db,
     }
 }
@@ -231,5 +235,70 @@ async fn a_command_naming_no_url_is_decided_without_reading_the_conversation() {
             .await
             .expect("no failure"),
         None
+    );
+}
+
+// --- D5: what the session actually reached ---------------------------------
+//
+// The tally is filled from inside the same `decide` as the checks above, which
+// is why it is driven here and not only in `external_reach`'s unit tests: the
+// two facts worth pinning are *when* it records, and that it does not record
+// what the gate refused.
+
+#[tokio::test]
+async fn an_allowed_call_is_tallied_against_the_conversation_it_came_from() {
+    let fx = fixture(None).await;
+    let decision = fx
+        .gate
+        .check_in_context(
+            USER,
+            "curl https://member.bilibili.com/x/web/arc/pre",
+            true,
+            false,
+            &context("conv-reach"),
+        )
+        .await
+        .expect("gate ran");
+    assert_eq!(decision, None, "no rules are stored, so the call is allowed");
+
+    let reach = fx.reach.summary("conv-reach").expect("the allowed call was tallied");
+    assert_eq!(reach.calls, 1);
+    assert_eq!(reach.hosts.get("member.bilibili.com"), Some(&1));
+}
+
+#[tokio::test]
+async fn a_refused_call_is_not_tallied_as_something_the_session_reached() {
+    // Reporting a blocked host as reached would tell the user they were
+    // exposed to exactly the site the guardrail kept them off.
+    let fx = fixture(Some(r#"{"allowedHosts":["bilibili.com"]}"#)).await;
+    let decision = fx
+        .gate
+        .check_in_context(
+            USER,
+            "curl https://www.xiaohongshu.com/api/sns/web/v1/feed",
+            true,
+            false,
+            &context("conv-reach"),
+        )
+        .await
+        .expect("gate ran");
+    assert!(decision.is_some(), "the host is not on the allowed list");
+
+    assert!(
+        fx.reach.summary("conv-reach").is_none(),
+        "a refused call reached nothing, so there is nothing to report"
+    );
+}
+
+#[tokio::test]
+async fn a_command_naming_no_host_leaves_the_tally_untouched() {
+    let fx = fixture(None).await;
+    fx.gate
+        .check_in_context(USER, "ls -la", false, true, &context("conv-reach"))
+        .await
+        .expect("gate ran");
+    assert!(
+        fx.reach.summary("conv-reach").is_none(),
+        "`ls` is not an external operation; counting it would drown the real ones"
     );
 }

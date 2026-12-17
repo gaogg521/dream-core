@@ -68,6 +68,10 @@ pub struct SystemRouterState {
     /// whichever backend is authoritative for governance and pushes it here,
     /// because the tool call is made on this machine.
     pub tool_security: std::sync::Arc<crate::tool_security::ToolSecurityService>,
+    /// What each conversation's allowed tool calls have actually reached
+    /// outside this machine, so a session can be asked what it touched. Shares
+    /// the instance with the tool-call gate, which is what fills it.
+    pub external_reach: std::sync::Arc<crate::external_reach::ExternalReachLedger>,
     /// The company memory this member may read, synced down so recall can
     /// happen without the prompt leaving the machine.
     pub team_memory: std::sync::Arc<crate::team_memory::TeamMemoryService>,
@@ -166,6 +170,10 @@ pub fn system_routes(state: SystemRouterState) -> Router {
         .route(
             "/api/tool-security/local-policy",
             get(get_local_tool_policy).post(set_local_tool_policy),
+        )
+        .route(
+            "/api/tool-security/external-reach/{conversation_id}",
+            get(get_external_reach).delete(forget_external_reach),
         )
         .route(
             "/api/enterprise/upstream",
@@ -552,6 +560,30 @@ async fn set_local_tool_policy(
         .map_err(ApiError::from)?;
     state.tool_security.set_local_policy(policy);
     Ok(Json(ApiResponse::ok(state.tool_security.local_policy())))
+}
+
+/// What this conversation's tool calls reached outside the machine.
+///
+/// Answers with an empty tally rather than 404 for a conversation this process
+/// has no record of: "nothing was reached" and "the app restarted so we no
+/// longer know" both mean there is nothing to show, and a 404 here would read
+/// in the UI as an error rather than as a quiet session.
+async fn get_external_reach(
+    State(state): State<SystemRouterState>,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<ApiResponse<crate::external_reach::ConversationReach>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state.external_reach.summary(&conversation_id).unwrap_or_default(),
+    )))
+}
+
+/// Clear this conversation's tally, so its hosts announce as new again.
+async fn forget_external_reach(
+    State(state): State<SystemRouterState>,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<ApiResponse<bool>>, ApiError> {
+    state.external_reach.forget(&conversation_id);
+    Ok(Json(ApiResponse::ok(true)))
 }
 
 /// The stored local policy, or the default when there is none / it is

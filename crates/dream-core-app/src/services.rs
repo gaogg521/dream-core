@@ -86,6 +86,8 @@ pub struct AppServices {
     /// The company's tool-call policy as this machine received it. Enforced
     /// locally because the tool call happens locally — see the module.
     pub tool_security: Arc<dream_core_system::ToolSecurityService>,
+    /// What each conversation's tool calls reached outside this machine (D5).
+    pub external_reach: Arc<dream_core_system::ExternalReachLedger>,
     /// The client's channel to the company server (C0-1 plan A). Memory-only;
     /// empty until the renderer pushes it.
     pub enterprise_upstream: Arc<dream_core_system::EnterpriseUpstreamService>,
@@ -497,6 +499,10 @@ impl AppServices {
         // same instance the `/api/tool-security/policy` route writes. Not
         // feature-gated — the personal build is precisely the one that needs it.
         let tool_security = Arc::new(dream_core_system::ToolSecurityService::new());
+        // Shared the same way and for the same reason: the gate fills it on
+        // every allowed tool call, and the route that answers "what did this
+        // session touch" must read that very instance, not a second one.
+        let external_reach = Arc::new(dream_core_system::ExternalReachLedger::new());
         // The client's channel to the company server (C0-1 plan A): pushed by
         // the renderer, read by the tool-call approval gate. Memory-only —
         // see the module doc.
@@ -596,6 +602,7 @@ impl AppServices {
                 events: Some(event_bus.clone()),
                 conversations: Some(conversation_repo.clone()),
                 preferences: Some(client_pref_repo.clone()),
+                reach: Some(external_reach.clone()),
             })),
             // Enterprise memory recall (P2-2 §B.4 完整版): a per-turn ACP
             // prompt hook injects the caller's readable memory into every
@@ -694,6 +701,7 @@ impl AppServices {
             skill_repo,
             content_inspection: Arc::new(dream_core_system::ContentInspectionService::new()),
             tool_security: tool_security.clone(),
+            external_reach: external_reach.clone(),
             enterprise_upstream: enterprise_upstream.clone(),
             team_memory: team_memory.clone(),
             send_policy: send_policy.clone(),
