@@ -159,19 +159,25 @@ impl AcpAgentManager {
     /// external-reach tally, its first-touch alarm — is fed even when the
     /// session never asks permission.
     ///
-    /// Skips `failed` calls. A call the gate itself refused comes back failed,
-    /// and reporting it would tell the member they reached exactly the site
-    /// the guardrail kept them off. The cost is that a call which failed for
-    /// its own reasons (a dead host, a bad flag) is not counted either — an
-    /// undercount, which is the right way to be wrong here.
+    /// Counts a call only once it reports `completed`. A call the gate refuses
+    /// comes back `failed`, and reporting it would tell the member they
+    /// reached exactly the site the guardrail kept them off.
+    ///
+    /// Skipping `failed` alone is not enough, and that gap shipped: every call
+    /// announces itself `pending` first, so a refused call was already tallied
+    /// — and its first-touch alarm already raised — before the refusal arrived.
+    /// Verified on a real Claude Code session: a `Bash` curl to a host the
+    /// local rules blocked still produced "this conversation reached
+    /// example.org".
+    ///
+    /// The cost is that a call which failed for its own reasons (a dead host,
+    /// a bad flag) is not counted either — an undercount, which is the right
+    /// way to be wrong here.
     async fn report_tool_call_to_gate(&self, data: &crate::protocol::events::AcpToolCallEventData) {
         let Some(gate) = self.permission_router.security_gate() else {
             return;
         };
-        if matches!(
-            data.update.status,
-            Some(crate::protocol::events::AcpToolCallStatus::Failed)
-        ) {
+        if !counts_as_reached(data.update.status) {
             return;
         }
         // The same text the permission path would flatten: a Bash call carries
@@ -208,6 +214,15 @@ impl AcpAgentManager {
             let _ = self.domain_event_tx.send(event).await;
         }
     }
+}
+
+/// Whether a tool call in this state actually reached what it named.
+///
+/// Only `completed` does. `pending` and `in_progress` are announcements, not
+/// outcomes — the call may still be refused — and `failed` includes every
+/// refusal the gate itself issued.
+fn counts_as_reached(status: Option<crate::protocol::events::AcpToolCallStatus>) -> bool {
+    matches!(status, Some(crate::protocol::events::AcpToolCallStatus::Completed))
 }
 
 #[cfg(test)]
@@ -373,5 +388,35 @@ mod tests {
             notification_rx.recv().await.is_none(),
             "notification_rx must not receive events that were broadcast on event_tx"
         );
+    }
+}
+
+#[cfg(test)]
+mod external_reach_tally_tests {
+    use super::counts_as_reached;
+    use crate::protocol::events::AcpToolCallStatus;
+
+    #[test]
+    fn a_completed_call_is_the_only_one_that_reached_anything() {
+        assert!(counts_as_reached(Some(AcpToolCallStatus::Completed)));
+    }
+
+    #[test]
+    fn a_refused_call_is_not_reported_as_reached() {
+        assert!(!counts_as_reached(Some(AcpToolCallStatus::Failed)));
+    }
+
+    #[test]
+    fn the_announcement_that_precedes_every_call_is_not_an_outcome() {
+        // The gap this guard closes: a refused call announces itself `pending`
+        // before the refusal arrives, so counting announcements told the member
+        // they reached the very host the rules had blocked.
+        assert!(!counts_as_reached(Some(AcpToolCallStatus::Pending)));
+        assert!(!counts_as_reached(Some(AcpToolCallStatus::InProgress)));
+    }
+
+    #[test]
+    fn an_update_that_carries_no_status_says_nothing_about_reaching() {
+        assert!(!counts_as_reached(None));
     }
 }
