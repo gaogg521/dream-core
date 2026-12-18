@@ -3310,7 +3310,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-agent"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3341,7 +3341,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-compact"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "regex",
  "serde",
@@ -3353,7 +3353,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-config"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3378,7 +3378,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-mcp"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3400,7 +3400,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-memory"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "chrono",
  "dream-engine-config",
@@ -3414,7 +3414,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-process"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "libc",
  "tokio",
@@ -3426,7 +3426,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-protocol"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "async-trait",
  "dream-engine-types",
@@ -3440,7 +3440,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-providers"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3469,7 +3469,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-skills"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3496,7 +3496,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-tools"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3519,7 +3519,7 @@ dependencies = [
 [[package]]
 name = "dream-engine-types"
 version = "0.2.11"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7879,7 +7879,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9201,7 +9201,7 @@ dependencies = [
 [[package]]
 name = "workspace-hack"
 version = "0.1.0"
-source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#95b51a5be2093123b34eef6fe94c58e72b596313"
+source = "git+https://github.com/gaogg521/dream-engine.git?branch=main#d22eaa51125ddb2d38e482a4366b184b5ac40d71"
 dependencies = [
  "bitflags 2.13.1",
  "cc",
