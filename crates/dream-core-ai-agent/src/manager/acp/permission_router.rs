@@ -21,6 +21,34 @@ struct PendingPermission {
     confirmation: Confirmation,
 }
 
+/// Per-call-id reasons this router's own security-gate check denied a tool
+/// call for — picked up once by the matching `tool_call_update` notification
+/// so the transcript can show the actual reason instead of the ACP adapter's
+/// fixed "User refused permission to run tool".
+///
+/// Display-only: the adapter decides what the model itself is told (and
+/// ignores any `_meta` we attach to the permission response for this path —
+/// verified against `claude-agent-acp@0.115.0`'s `permissions.js`/
+/// `effects.js`, which return before consulting it). This store only
+/// overlays the copy of the notification we broadcast to our own UI, after
+/// the adapter has already decided the call failed; it never reaches the
+/// agent or changes what it does next.
+#[derive(Default, Clone)]
+pub struct DenialReasonStore(Arc<StdMutex<HashMap<String, String>>>);
+
+impl DenialReasonStore {
+    pub fn record(&self, call_id: impl Into<String>, reason: impl Into<String>) {
+        self.0.lock().unwrap().insert(call_id.into(), reason.into());
+    }
+
+    /// Removes and returns the reason once a matching notification has
+    /// claimed it, so a later duplicate or unrelated update for the same
+    /// call id doesn't quote a stale denial.
+    pub fn take(&self, call_id: &str) -> Option<String> {
+        self.0.lock().unwrap().remove(call_id)
+    }
+}
+
 /// Routes ACP permission requests from the protocol layer to the user
 /// (via `event_tx`) and back (via `confirm`). Owns the receiver channel
 /// for incoming permission requests, the pending responder map, and the
@@ -39,6 +67,10 @@ pub struct PermissionRouter {
     /// fetch denial, `None` for personal builds and tests — every tool call
     /// then flows through unmodified, exactly as before this existed.
     tool_call_security_gate: Option<Arc<dyn ToolCallSecurityGate>>,
+    /// Shared with the notification-handling side of the same connection so
+    /// a gate denial's specific reason can overlay the adapter's generic
+    /// failure text before it reaches our own UI.
+    denial_reasons: DenialReasonStore,
 }
 
 impl PermissionRouter {
@@ -47,6 +79,7 @@ impl PermissionRouter {
         permission_rx: mpsc::Receiver<PermissionRequest>,
         user_id: String,
         tool_call_security_gate: Option<Arc<dyn ToolCallSecurityGate>>,
+        denial_reasons: DenialReasonStore,
     ) -> Self {
         Self {
             permission_rx: Mutex::new(permission_rx),
@@ -54,6 +87,7 @@ impl PermissionRouter {
             closing: AtomicBool::new(false),
             user_id,
             tool_call_security_gate,
+            denial_reasons,
         }
     }
 
@@ -123,6 +157,7 @@ impl PermissionRouter {
                                 reason,
                                 "ACP permission request blocked by company security policy"
                             );
+                            this.denial_reasons.record(call_id.clone(), reason);
                             let decision = match select_reject_option_id(&perm_req.request) {
                                 Some(option_id) => PermissionDecision::Selected { option_id },
                                 None => PermissionDecision::Cancelled,
@@ -144,6 +179,10 @@ impl PermissionRouter {
                                 call_id,
                                 error,
                                 "ACP permission security-policy check failed; blocking this call"
+                            );
+                            this.denial_reasons.record(
+                                call_id.clone(),
+                                "blocked: the security-policy check itself failed, so this call was refused rather than let through unchecked",
                             );
                             let decision = match select_reject_option_id(&perm_req.request) {
                                 Some(option_id) => PermissionDecision::Selected { option_id },
@@ -426,7 +465,7 @@ mod tests {
     #[test]
     fn get_confirmations_returns_pending_acp_permission() {
         let (_tx, rx) = mpsc::channel(1);
-        let router = PermissionRouter::new(rx, "test-user".to_owned(), None);
+        let router = PermissionRouter::new(rx, "test-user".to_owned(), None, DenialReasonStore::default());
         let (response_tx, _response_rx) = oneshot::channel();
 
         router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
@@ -441,7 +480,7 @@ mod tests {
     #[test]
     fn confirm_removes_pending_confirmation_and_forwards_option() {
         let (_tx, rx) = mpsc::channel(1);
-        let router = PermissionRouter::new(rx, "test-user".to_owned(), None);
+        let router = PermissionRouter::new(rx, "test-user".to_owned(), None, DenialReasonStore::default());
         let (response_tx, mut response_rx) = oneshot::channel();
         router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
 
@@ -578,7 +617,7 @@ mod tests {
     #[test]
     fn confirm_missing_permission_returns_specific_error() {
         let (_tx, rx) = mpsc::channel(1);
-        let router = PermissionRouter::new(rx, "test-user".to_owned(), None);
+        let router = PermissionRouter::new(rx, "test-user".to_owned(), None, DenialReasonStore::default());
 
         let error = router
             .confirm("missing-tool", "allow_once".to_owned(), "conv-1")
@@ -594,7 +633,7 @@ mod tests {
     #[test]
     fn cancel_all_removes_pending_confirmations() {
         let (_tx, rx) = mpsc::channel(1);
-        let router = PermissionRouter::new(rx, "test-user".to_owned(), None);
+        let router = PermissionRouter::new(rx, "test-user".to_owned(), None, DenialReasonStore::default());
         let (response_tx, _response_rx) = oneshot::channel();
         router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
 
@@ -606,7 +645,12 @@ mod tests {
     #[tokio::test]
     async fn start_routes_permission_request_and_exposes_recoverable_confirmation() {
         let (permission_tx, permission_rx) = mpsc::channel(1);
-        let router = Arc::new(PermissionRouter::new(permission_rx, "test-user".to_owned(), None));
+        let router = Arc::new(PermissionRouter::new(
+            permission_rx,
+            "test-user".to_owned(),
+            None,
+            DenialReasonStore::default(),
+        ));
         let runtime = AgentRuntime::new("conv-1", "/tmp/workspace", 8);
         let mut event_rx = runtime.subscribe();
         router.start(runtime);
@@ -659,7 +703,12 @@ mod tests {
     #[tokio::test]
     async fn start_auto_approves_team_mcp_with_existing_option_id() {
         let (permission_tx, permission_rx) = mpsc::channel(1);
-        let router = Arc::new(PermissionRouter::new(permission_rx, "test-user".to_owned(), None));
+        let router = Arc::new(PermissionRouter::new(
+            permission_rx,
+            "test-user".to_owned(),
+            None,
+            DenialReasonStore::default(),
+        ));
         let runtime = AgentRuntime::new("conv-1", "/tmp/workspace", 8);
         router.start(runtime);
 
@@ -718,6 +767,7 @@ mod tests {
             permission_rx,
             "test-user".to_owned(),
             Some(Arc::new(gate)),
+            DenialReasonStore::default(),
         ))
     }
 
@@ -927,6 +977,7 @@ mod tests {
             permission_rx,
             "test-user".to_owned(),
             Some(gate.clone() as Arc<dyn ToolCallSecurityGate>),
+            DenialReasonStore::default(),
         ));
         router.start(AgentRuntime::new("conv-acp-7", "/tmp/workspace", 8));
 
@@ -978,6 +1029,7 @@ mod tests {
             permission_rx,
             "test-user".to_owned(),
             Some(gate.clone() as Arc<dyn ToolCallSecurityGate>),
+            DenialReasonStore::default(),
         ));
         let runtime = AgentRuntime::new("conv-1", "/tmp/workspace", 8);
         router.start(runtime);
@@ -1004,6 +1056,7 @@ mod tests {
             permission_rx,
             "test-user".to_owned(),
             Some(gate.clone() as Arc<dyn ToolCallSecurityGate>),
+            DenialReasonStore::default(),
         ));
         let runtime = AgentRuntime::new("conv-1", "/tmp/workspace", 8);
         router.start(runtime);

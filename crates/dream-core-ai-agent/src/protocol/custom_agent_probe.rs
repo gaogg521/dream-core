@@ -216,6 +216,7 @@ async fn run_handshake(proc: &CliAgentProcess) -> ProbeOutcome {
             timeout: Duration::from_secs(INIT_TIMEOUT_SECS),
             cold_start: false,
         },
+        crate::manager::acp::DenialReasonStore::default(),
     );
     let protocol = tokio::select! {
         biased;

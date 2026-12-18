@@ -24,6 +24,6 @@ pub use agent_reconcile::ReconcileAction;
 pub use catalog_forwarder::CatalogForwarder;
 pub(crate) use hooks::format_assistant_rules;
 pub use hooks::{AssistantRulesHook, SessionNewPreludeHook};
-pub use permission_router::PermissionRouter;
+pub use permission_router::{DenialReasonStore, PermissionRouter};
 pub use session::AcpSession;
 pub use vision_image_hook::ImageAttachmentVisionHook;

@@ -202,6 +202,7 @@ impl AcpProtocol {
         terminal_label: &str,
         terminal_cwd: Option<std::path::PathBuf>,
         init_budget: InitBudget,
+        denial_reasons: crate::manager::acp::DenialReasonStore,
     ) -> Result<Self, AcpError> {
         let alive = Arc::new(AtomicBool::new(true));
         let replay_suppression = Arc::new(AtomicBool::new(false));
@@ -232,6 +233,7 @@ impl AcpProtocol {
             Arc::clone(&alive),
             Arc::clone(&replay_suppression),
             Arc::clone(&terminal_registry),
+            denial_reasons,
         ));
 
         // Wait for init to complete with timeout.
@@ -638,6 +640,7 @@ async fn run_sdk_background(
     alive: Arc<AtomicBool>,
     replay_suppression: Arc<AtomicBool>,
     terminal_registry: Arc<crate::terminal::TerminalRegistry>,
+    denial_reasons: crate::manager::acp::DenialReasonStore,
 ) {
     // Tolerant transport: intercept incoming lines *before* the SDK parses them
     // so CodeBuddy's non-standard dialect notifications (`session_end` /
@@ -696,6 +699,7 @@ async fn run_sdk_background(
                 let event_tx = event_tx.clone();
                 let notification_tx = notification_tx.clone();
                 let replay_suppression = Arc::clone(&replay_suppression);
+                let denial_reasons = denial_reasons.clone();
                 async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
                     // Fan out the raw SDK notification to the manager's apply-loop
                     // FIRST, so session state is consistent by the time the UI
@@ -711,7 +715,7 @@ async fn run_sdk_background(
                     // notification_tx (event_tracker still needs metadata like
                     // available_commands_update), but skip the UI broadcast.
                     if !replay_suppression.load(Ordering::Acquire) {
-                        handle_session_notification(notification, &event_tx).await;
+                        handle_session_notification(notification, &event_tx, &denial_reasons).await;
                     }
                     Ok(())
                 }
@@ -838,10 +842,14 @@ async fn run_sdk_background(
 async fn handle_session_notification(
     notification: SessionNotification,
     event_tx: &broadcast::Sender<AgentStreamEvent>,
+    denial_reasons: &crate::manager::acp::DenialReasonStore,
 ) {
     log_agent_notify("session/update", &json_str(&notification));
 
-    let events = stream_event::session_notification_to_events(&notification);
+    let mut events = stream_event::session_notification_to_events(&notification);
+    for event in &mut events {
+        stream_event::overlay_security_gate_denial_reason(event, denial_reasons);
+    }
     for event in events {
         if let Err(e) = event_tx.send(event) {
             // broadcast::SendError means no active receivers — expected when

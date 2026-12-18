@@ -177,3 +177,186 @@ pub struct ToolGroupEntry {
     #[serde(default)]
     pub description: Option<String>,
 }
+
+/// Claude Code's own marker for a tool call it never ran because a
+/// permission rule rejected it (as opposed to the agent choosing not to, or
+/// the run itself failing) — present on the `tool_call_update` notification
+/// in `_meta.claudeCode.nonExecutionKind`. Verified against a real captured
+/// response: `{"_meta":{"claudeCode":{"toolName":"Bash",
+/// "nonExecutionKind":"permission-rule"}}}`.
+fn is_permission_rule_denial(data: &AcpToolCallEventData) -> bool {
+    matches!(data.update.status, Some(AcpToolCallStatus::Failed))
+        && data
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("claudeCode"))
+            .and_then(|claude_code| claude_code.get("nonExecutionKind"))
+            .and_then(|kind| kind.as_str())
+            == Some("permission-rule")
+}
+
+/// If `event` is a `tool_call_update` for a call our own security gate
+/// denied, and `reasons` still holds that call's reason, replace the
+/// adapter's fixed "User refused permission to run tool" text with it.
+///
+/// Claude Code decides what the model itself is told independently of this
+/// notification (its own `RequestPermissionResponse` carries no reason field
+/// for this outcome — verified against `claude-agent-acp@0.115.0`'s
+/// `permissions.js`/`effects.js`, which never read `_meta` on this path).
+/// This only overlays the copy of the event we broadcast to our own UI,
+/// after the adapter has already decided and reported the call failed.
+pub(crate) fn overlay_security_gate_denial_reason(
+    event: &mut crate::protocol::events::AgentStreamEvent,
+    reasons: &crate::manager::acp::permission_router::DenialReasonStore,
+) {
+    let crate::protocol::events::AgentStreamEvent::AcpToolCall(data) = event else {
+        return;
+    };
+    if !is_permission_rule_denial(data) {
+        return;
+    }
+    let Some(reason) = reasons.take(&data.update.tool_call_id) else {
+        return;
+    };
+    data.update.content = Some(vec![AcpToolCallContentItem::Content {
+        content: AcpToolCallTextBlock {
+            block_type: AcpToolCallTextBlockType::Text,
+            text: reason.clone(),
+        },
+    }]);
+    data.update.raw_output = Some(Value::String(reason));
+}
+
+#[cfg(test)]
+mod denial_reason_overlay_tests {
+    use super::*;
+    use crate::manager::acp::permission_router::DenialReasonStore;
+    use crate::protocol::events::AgentStreamEvent;
+
+    fn failed_permission_rule_call(tool_call_id: &str) -> AgentStreamEvent {
+        AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
+            session_id: "session-1".into(),
+            update: AcpToolCallUpdateData {
+                session_update: AcpToolCallSessionUpdateKind::ToolCallUpdate,
+                tool_call_id: tool_call_id.into(),
+                status: Some(AcpToolCallStatus::Failed),
+                title: Some("curl https://blocked.example/".into()),
+                kind: Some(AcpToolCallKind::Execute),
+                raw_input: None,
+                raw_output: Some(Value::String("User refused permission to run tool".into())),
+                content: Some(vec![AcpToolCallContentItem::Content {
+                    content: AcpToolCallTextBlock {
+                        block_type: AcpToolCallTextBlockType::Text,
+                        text: "User refused permission to run tool".into(),
+                    },
+                }]),
+                locations: None,
+            },
+            meta: Some(
+                serde_json::json!({
+                    "claudeCode": { "toolName": "Bash", "nonExecutionKind": "permission-rule" }
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        })
+    }
+
+    fn text_of(event: &AgentStreamEvent) -> &str {
+        let AgentStreamEvent::AcpToolCall(data) = event else {
+            panic!("expected AcpToolCall event");
+        };
+        let Some(AcpToolCallContentItem::Content { content }) = data.update.content.as_ref().and_then(|c| c.first())
+        else {
+            panic!("expected a text content item");
+        };
+        &content.text
+    }
+
+    #[test]
+    fn replaces_the_generic_text_with_the_gates_own_reason() {
+        let reasons = DenialReasonStore::default();
+        reasons.record(
+            "call-1",
+            "blocked by your own tool rules: host 'blocked.example' is not on the allowed list",
+        );
+        let mut event = failed_permission_rule_call("call-1");
+
+        overlay_security_gate_denial_reason(&mut event, &reasons);
+
+        assert_eq!(
+            text_of(&event),
+            "blocked by your own tool rules: host 'blocked.example' is not on the allowed list"
+        );
+        let AgentStreamEvent::AcpToolCall(data) = &event else {
+            unreachable!()
+        };
+        assert_eq!(
+            data.update.raw_output,
+            Some(Value::String(
+                "blocked by your own tool rules: host 'blocked.example' is not on the allowed list".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_reason_is_claimed_once_a_duplicate_update_for_the_same_call_keeps_the_generic_text() {
+        let reasons = DenialReasonStore::default();
+        reasons.record(
+            "call-1",
+            "blocked by your own tool rules: host 'blocked.example' is not on the allowed list",
+        );
+        let mut first = failed_permission_rule_call("call-1");
+        overlay_security_gate_denial_reason(&mut first, &reasons);
+
+        let mut second = failed_permission_rule_call("call-1");
+        overlay_security_gate_denial_reason(&mut second, &reasons);
+
+        assert_eq!(text_of(&second), "User refused permission to run tool");
+    }
+
+    #[test]
+    fn an_ordinary_failure_with_no_gate_marker_is_left_exactly_as_the_adapter_sent_it() {
+        let reasons = DenialReasonStore::default();
+        // No call() — the gate never denied this one; it failed for its own
+        // reason (bad flag, dead host, whatever the agent itself reports).
+        let mut event = failed_permission_rule_call("call-2");
+        let AgentStreamEvent::AcpToolCall(data) = &mut event else {
+            unreachable!()
+        };
+        data.meta = None;
+
+        overlay_security_gate_denial_reason(&mut event, &reasons);
+
+        assert_eq!(text_of(&event), "User refused permission to run tool");
+    }
+
+    #[test]
+    fn a_stored_reason_with_no_matching_in_flight_failure_is_simply_never_claimed() {
+        let reasons = DenialReasonStore::default();
+        reasons.record("call-1", "blocked: host not allowed");
+        // A tool_call (not a tool_call_update) for the same id, still pending —
+        // the matching failed update hasn't arrived yet.
+        let mut event = AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
+            session_id: "session-1".into(),
+            update: AcpToolCallUpdateData {
+                session_update: AcpToolCallSessionUpdateKind::ToolCall,
+                tool_call_id: "call-1".into(),
+                status: Some(AcpToolCallStatus::Pending),
+                title: Some("curl https://blocked.example/".into()),
+                kind: Some(AcpToolCallKind::Execute),
+                raw_input: None,
+                raw_output: None,
+                content: None,
+                locations: None,
+            },
+            meta: None,
+        });
+
+        overlay_security_gate_denial_reason(&mut event, &reasons);
+
+        // Still sitting there for the actual failed update to claim.
+        assert_eq!(reasons.take("call-1"), Some("blocked: host not allowed".to_owned()));
+    }
+}

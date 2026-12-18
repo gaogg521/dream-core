@@ -179,11 +179,12 @@ const STARTUP_STDERR_PEEK_LINES: usize = 64;
 async fn spawn_and_connect_acp(
     params: &AcpSessionParams,
     runtime: &AgentRuntime,
+    denial_reasons: crate::manager::acp::DenialReasonStore,
 ) -> Result<AcpStartupConnection, AgentError> {
     let mut corrupt_npx_cache_repair = CorruptNpxCacheRepair::default();
 
     loop {
-        match spawn_and_connect_acp_once(params, runtime).await {
+        match spawn_and_connect_acp_once(params, runtime, denial_reasons.clone()).await {
             Ok(connection) => return Ok(connection),
             Err(AcpStartupConnectError::StartupCrash {
                 exit_code,
@@ -237,6 +238,7 @@ fn register_spawned_process(
 async fn spawn_and_connect_acp_once(
     params: &AcpSessionParams,
     runtime: &AgentRuntime,
+    denial_reasons: crate::manager::acp::DenialReasonStore,
 ) -> Result<AcpStartupConnection, AcpStartupConnectError> {
     let process = Arc::new(
         CliAgentProcess::spawn_for_sdk(params.command_spec.clone())
@@ -280,6 +282,7 @@ async fn spawn_and_connect_acp_once(
         &params.conversation_id,
         Some(std::path::PathBuf::from(&params.workspace.path)),
         crate::protocol::acp_init_budget::init_budget(&params.command_spec),
+        denial_reasons,
     );
     tokio::pin!(connect_fut);
     let protocol = tokio::select! {
@@ -705,8 +708,12 @@ impl AcpAgentManager {
         // events that were broadcast for the UI (e.g. from emit_snapshot_events).
         let (domain_event_tx, domain_event_rx) = mpsc::channel(256);
         let runtime = AgentRuntime::new(params.conversation_id.clone(), params.workspace.path.clone(), 256);
+        // Shared with the notification-handling side of this same connection
+        // (`handle_session_notification`) so a gate denial's specific reason
+        // can overlay the adapter's generic failure text in our own UI.
+        let denial_reasons = crate::manager::acp::DenialReasonStore::default();
 
-        let startup = spawn_and_connect_acp(&params, &runtime).await?;
+        let startup = spawn_and_connect_acp(&params, &runtime, denial_reasons.clone()).await?;
         let AcpStartupConnection {
             process,
             protocol,
@@ -717,6 +724,7 @@ impl AcpAgentManager {
             permission_rx,
             params.user_id.clone(),
             tool_call_security_gate,
+            denial_reasons,
         ));
 
         let snapshot = params.session_snapshot.as_ref();
