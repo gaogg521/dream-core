@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.1.114](https://github.com/gaogg521/dream-core/compare/v0.1.113...v0.1.114) (2026-12-18)
+
+
+### Features
+
+* **acp:** 助手规则改走 session/new 的 _meta.systemPrompt ([a5efe02](https://github.com/gaogg521/dream-core/commit/a5efe026a2f6c437237cf9df61ec575cd0afda0b))
+* **acp:** 压缩摘要现在能看见了——声明 session.compaction 并把它渲染成同一张卡（C3） ([a5b874a](https://github.com/gaogg521/dream-core/commit/a5b874a1cd3187b2c1b5c1f1bab59bc6a4d08e35))
+* **agent:** 为内置浏览器和正文读取工具传递对话标识 ([b502905](https://github.com/gaogg521/dream-core/commit/b502905c32ae901f69b7b7e17cbd5fd3f1f252c8))
+* **security:** 单机也能设工具调用边界，并加上主机白名单与会话作用域 ([a4467dd](https://github.com/gaogg521/dream-core/commit/a4467dd6712eca1d786c047e0b2a3814e8a953c8))
+* **security:** 记下每个会话真正访问过的外部主机，首次访问即告警（D5） ([7998843](https://github.com/gaogg521/dream-core/commit/7998843873b68f8274c062b8bb14604fbb95d0cb))
+
+
+### Bug Fixes
+
+* **acp:** 助手规则改为每轮注入，不再只在首条消息里 ([209757b](https://github.com/gaogg521/dream-core/commit/209757b6f90ed7f1245792390a6c5cd92c981327))
+* **acp:** 安全闸门拒绝的工具调用在界面上显示真实原因 ([1ee4c76](https://github.com/gaogg521/dream-core/commit/1ee4c765055eec72e81d09e266ae0a06876f4ecb))
+* **acp:** 把用户自己的 CLAUDE.md 与 agents/ 带进桥接的隔离配置目录 ([5446b27](https://github.com/gaogg521/dream-core/commit/5446b2720eb33bfabbd0dab564ce5b86cec2616b))
+* **agent,channel:** 修正超时归因、空 provider 报错、技能与 stderr 日志分级、钉钉清退 ([febd934](https://github.com/gaogg521/dream-core/commit/febd9347be8ff0cef8409ea44fd4979431853227))
+* **channel:** 插件放弃重连后上报终态，并修正三个插件的重连判据 ([0a875c9](https://github.com/gaogg521/dream-core/commit/0a875c968ad82cd25a9234a0b6066a4a51885d76))
+* **ci:** 修掉主干连续两轮 CI 失败的两处 ([d2076ac](https://github.com/gaogg521/dream-core/commit/d2076ac2addb1c7574b9530195b16e41dbf7f183))
+* **claude:** 已卸载的 cc-switch 残留不再覆盖用户自己的 provider ([c86356e](https://github.com/gaogg521/dream-core/commit/c86356eca2fd3477d03463764eb9cf08ad015b49))
+* **conversation:** 模型恢复后同一个会话不再一直报错 ([9cec8af](https://github.com/gaogg521/dream-core/commit/9cec8af250323a431bd0084c76d428410e7c1a7c))
+* **deps:** 升级 lettre 与 p521，清掉 cargo audit 的 6 个漏洞 ([a4af63c](https://github.com/gaogg521/dream-core/commit/a4af63c0be7300919dc6dc84eeb9129d4291a97e))
+* **realtime:** 三个会话事件补上 user_id，否则广播出去就被丢掉 ([219322e](https://github.com/gaogg521/dream-core/commit/219322e1e73b903f503ec86207df2504ee430f14))
+* **security:** 外部访问账本改从工具调用通知喂，不再依赖权限请求 ([f7bafee](https://github.com/gaogg521/dream-core/commit/f7bafee2a810312bbbbeaccf794d281ca56e4556))
+* **security:** 外部访问账本改在完成时记，命令文本从开场帧记住 ([bcb6179](https://github.com/gaogg521/dream-core/commit/bcb6179193a92d3a11df449c71b7afa654e8bd0e))
+* **security:** 被拒绝的调用不再被记成「本会话访问过的站点」 ([18591ed](https://github.com/gaogg521/dream-core/commit/18591ed77649e925660f1ac0fc7a0fa73d7e56d8))
+
+
+### Performance Improvements
+
+* **claude:** 镜像改为同步，跳过未变更的文件 ([1a5658c](https://github.com/gaogg521/dream-core/commit/1a5658cf65994173dc0da516c9b745b16109ffcf))
+* **db:** 完整性检查改走独立连接池，不再冒充慢查询告警 ([f298e16](https://github.com/gaogg521/dream-core/commit/f298e169f2b36ba35967e8f4b9206807179c87b6))
+
 ## [0.1.113](https://github.com/gaogg521/dream-core/compare/v0.1.112...v0.1.113) (2026-12-09)
 
 
