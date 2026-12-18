@@ -599,6 +599,12 @@ pub struct AcpAgentManager {
     /// and back. Owns the receiver channel, pending map, and closing flag.
     pub(super) permission_router: Arc<PermissionRouter>,
 
+    /// Command text per in-flight tool call, kept until that call reaches a
+    /// terminal state. The external-reach tally is fed on completion, but the
+    /// agent names the command only on the opening frame — see
+    /// `report_tool_call_to_gate`.
+    pub(super) pending_tool_commands: std::sync::Mutex<std::collections::HashMap<String, String>>,
+
     /// Shared skill manager — used to discover skills for first-message injection.
     pub(super) skill_manager: Arc<AcpSkillManager>,
 
@@ -776,6 +782,7 @@ impl AcpAgentManager {
             protocol,
             session_lock: Mutex::new(()),
             permission_router,
+            pending_tool_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
             skill_manager,
             domain_event_tx,
             pipeline,

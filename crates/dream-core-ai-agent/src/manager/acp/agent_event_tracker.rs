@@ -173,21 +173,40 @@ impl AcpAgentManager {
     /// The cost is that a call which failed for its own reasons (a dead host,
     /// a bad flag) is not counted either — an undercount, which is the right
     /// way to be wrong here.
+    ///
+    /// The command text has to be remembered from the announcing frame rather
+    /// than read off the completion: Claude Code names the command once, on
+    /// the opening `tool_call`, and its `completed` update carries only the
+    /// id, status and output. Reading the completion alone tallied nothing at
+    /// all — verified on a real session, where an allowed `curl` to a new host
+    /// raised no first-touch notice.
     async fn report_tool_call_to_gate(&self, data: &crate::protocol::events::AcpToolCallEventData) {
         let Some(gate) = self.permission_router.security_gate() else {
             return;
         };
+        let call_id = data.update.tool_call_id.clone();
+        let named = command_text_of(data);
+        if !named.trim().is_empty() {
+            self.pending_tool_commands
+                .lock()
+                .unwrap()
+                .insert(call_id.clone(), named);
+        }
+        // Both terminal states release the remembered text; only `completed`
+        // goes on to be counted.
+        let remembered = if matches!(
+            data.update.status,
+            Some(crate::protocol::events::AcpToolCallStatus::Completed)
+                | Some(crate::protocol::events::AcpToolCallStatus::Failed)
+        ) {
+            self.pending_tool_commands.lock().unwrap().remove(&call_id)
+        } else {
+            None
+        };
         if !counts_as_reached(data.update.status) {
             return;
         }
-        // The same text the permission path would flatten: a Bash call carries
-        // its command in the title, and `raw_input` holds whatever else the
-        // agent sent.
-        let mut command_text = data.update.title.clone().unwrap_or_default();
-        if let Some(raw_input) = data.update.raw_input.as_ref() {
-            command_text.push(' ');
-            command_text.push_str(&raw_input.to_string());
-        }
+        let command_text = remembered.unwrap_or_default();
         if command_text.trim().is_empty() {
             return;
         }
@@ -214,6 +233,17 @@ impl AcpAgentManager {
             let _ = self.domain_event_tx.send(event).await;
         }
     }
+}
+
+/// The same text the permission path would flatten: a Bash call carries its
+/// command in the title, and `raw_input` holds whatever else the agent sent.
+fn command_text_of(data: &crate::protocol::events::AcpToolCallEventData) -> String {
+    let mut text = data.update.title.clone().unwrap_or_default();
+    if let Some(raw_input) = data.update.raw_input.as_ref() {
+        text.push(' ');
+        text.push_str(&raw_input.to_string());
+    }
+    text
 }
 
 /// Whether a tool call in this state actually reached what it named.
