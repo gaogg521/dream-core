@@ -402,6 +402,9 @@ impl AppServices {
             Arc::new(SqliteConversationRepository::new(database.pool().clone()));
         // Where the machine's own tool rules live. The tool-call gate reads
         // them through here on its first call — see `ensure_local_policy_loaded`.
+        // Only the personal-build gate below actually consumes this; the
+        // enterprise one reads policy from the platform service instead.
+        #[cfg_attr(feature = "enterprise", allow(unused_variables))]
         let client_pref_repo: Arc<dyn dream_core_db::IClientPreferenceRepository> = Arc::new(
             dream_core_db::SqliteClientPreferenceRepository::new(database.pool().clone()),
         );

@@ -224,6 +224,8 @@ pub(crate) fn guard_mcp_selection(
 }
 
 /// The browser controller and page reader must address the same desktop webview.
+/// `aionui-browser` here is the same pre-rebrand legacy alias as above, not a
+/// second tool — an un-renamed row must still get the conversation env wired.
 pub(super) fn browser_conversation_env(name: &str, conversation_id: &str) -> Option<(String, String)> {
     if conversation_id.trim().is_empty() || !matches!(name, "one-browser" | "aionui-browser" | "one-page-reader") {
         return None;
@@ -233,6 +235,7 @@ pub(super) fn browser_conversation_env(name: &str, conversation_id: &str) -> Opt
 
 #[test]
 fn scoped_browser_tools_only() {
+    // Legacy alias included: it must behave exactly like `one-browser`.
     for name in ["one-browser", "aionui-browser", "one-page-reader"] {
         assert_eq!(
             browser_conversation_env(name, "conv-a"),
