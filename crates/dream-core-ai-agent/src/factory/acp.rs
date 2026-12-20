@@ -1038,6 +1038,24 @@ async fn load_user_mcp_servers_with_grants(
     servers
 }
 
+/// Codex spawns MCP servers with a sanitized environment that drops everything
+/// except PATH/TEMP/profile vars, so the CDP port and bridge token the in-app
+/// browser MCP normally inherits from the app's process tree never arrive.
+/// Pass them explicitly: the backend still has them, its children do not.
+fn browser_runtime_env(name: &str) -> Vec<(String, String)> {
+    browser_runtime_env_from(name, |key| std::env::var(key).ok())
+}
+
+fn browser_runtime_env_from(name: &str, lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    if !matches!(name, "one-browser" | "aionui-browser" | "one-page-reader") {
+        return Vec::new();
+    }
+    ["DREAM_CDP_ACTIVE_PORT", "DREAM_CDP_BRIDGE_TOKEN"]
+        .into_iter()
+        .filter_map(|key| lookup(key).map(|value| (key.to_owned(), value)))
+        .collect()
+}
+
 /// Convert an `McpServerRow` into the SDK `McpServer` shape used by
 /// `NewSessionRequest::mcp_servers`. Returns an error string when
 /// `transport_config` is malformed or required fields are missing.
@@ -1097,6 +1115,7 @@ async fn row_to_sdk_mcp_server(
             ]
             .into_iter()
             .flatten()
+            .chain(browser_runtime_env(&row.name))
             {
                 env_entries.retain(|(name, _)| name != &entry.0);
                 env_entries.push(entry);
@@ -1170,6 +1189,7 @@ async fn session_server_to_sdk_mcp_server(
             ]
             .into_iter()
             .flatten()
+            .chain(browser_runtime_env(&server.name))
             {
                 entries.retain(|(name, _)| name != &entry.0);
                 entries.push(entry);
@@ -1257,6 +1277,24 @@ mod tests {
     use super::*;
     use dream_core_api_types::AcpBuildExtra;
     use dream_core_api_types::TEAM_MCP_SERVER_NAME;
+
+    #[test]
+    fn browser_runtime_env_passes_the_cdp_port_and_token() {
+        let env = browser_runtime_env_from("one-browser", |key| match key {
+            "DREAM_CDP_ACTIVE_PORT" => Some("9230".to_owned()),
+            "DREAM_CDP_BRIDGE_TOKEN" => Some("token".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            env,
+            vec![
+                ("DREAM_CDP_ACTIVE_PORT".to_owned(), "9230".to_owned()),
+                ("DREAM_CDP_BRIDGE_TOKEN".to_owned(), "token".to_owned()),
+            ]
+        );
+        // Other servers keep their explicit env only.
+        assert!(browser_runtime_env_from("one-html-render", |_| Some("x".to_owned())).is_empty());
+    }
 
     mod shared_auto_memory {
         use super::super::apply_shared_auto_memory;
