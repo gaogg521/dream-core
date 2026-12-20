@@ -91,7 +91,7 @@ pub use keep_awake::{KeepAwakeController, NoopKeepAwakeController, SystemKeepAwa
 pub use metered_access::MeteredAccessService;
 pub use model_fetcher::ModelFetchService;
 pub use protocol::ProtocolDetectionService;
-pub use provider::ProviderService;
+pub use provider::{BridgeDefaultsRepos, ProviderService};
 pub use routes::{SystemRouterState, settings_routes, system_routes};
 pub use runtime_prepare::RuntimePrepareService;
 pub use send_policy::{SendPolicy, SendPolicyService};

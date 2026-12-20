@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use dream_core_ai_agent::agent_task::{AgentInstance, IAgentTask, IMockAgent};
 use dream_core_ai_agent::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
-use dream_core_ai_agent::protocol::events::{AgentStreamEvent, ErrorEventData, FinishEventData, TextEventData};
+use dream_core_ai_agent::protocol::events::{
+    AgentStreamEvent, ErrorEventData, FinishEventData, TextEventData, TipType, TipsEventData,
+};
 use dream_core_ai_agent::types::{
     BASE_URL_ENV, BuildTaskOptions, CONVERSATION_RUNTIME_CONTEXT_VERSION, HELPER_BIN_ENV, RUNTIME_TOKEN_ENV,
     SendMessageData,
@@ -194,6 +196,7 @@ struct RecordedAvailabilityFailure {
 
 #[derive(Default)]
 struct RecordingAvailabilityFeedback {
+    bridge_active: bool,
     successes: Mutex<Vec<(String, String)>>,
     failures: Mutex<Vec<RecordedAvailabilityFailure>>,
 }
@@ -222,6 +225,10 @@ impl AgentAvailabilityFeedbackPort for RecordingAvailabilityFeedback {
             message: message.to_owned(),
         });
         Ok(())
+    }
+
+    async fn bridge_active(&self, _user_id: &str, _agent_id: &str) -> bool {
+        self.bridge_active
     }
 }
 
@@ -3145,6 +3152,7 @@ async fn search_messages_empty_keyword_returns_bad_request() {
         keyword: "".into(),
         page: None,
         page_size: None,
+        scope: None,
     };
     let err = svc.search_messages("user_1", query).await.unwrap_err();
     assert!(matches!(err, ConversationError::BadRequest { .. }));
@@ -3158,6 +3166,7 @@ async fn search_messages_whitespace_keyword_returns_bad_request() {
         keyword: "   ".into(),
         page: None,
         page_size: None,
+        scope: None,
     };
     let err = svc.search_messages("user_1", query).await.unwrap_err();
     assert!(matches!(err, ConversationError::BadRequest { .. }));
@@ -6944,6 +6953,110 @@ async fn send_message_records_agent_availability_feedback_on_send_failure() {
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn empty_turn_auth_hint_keeps_bridged_agent_available() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let feedback = Arc::new(RecordingAvailabilityFeedback {
+        bridge_active: true,
+        ..Default::default()
+    });
+    svc.with_agent_availability_feedback(feedback.clone());
+
+    let mut create_req = make_create_req();
+    create_req.name = Some("Bridged Empty Turn Conversation".into());
+    create_req.source = Some(ConversationSource::DreamUi);
+    create_req.extra = json!({
+        "backend": "claude",
+        "agent_id": "agent-bridged-empty-turn",
+        "agent_source": "custom",
+        "workspace": ensure_test_workspace_path()
+    });
+
+    let conv = svc.create("user_1", create_req).await.unwrap();
+
+    // Mirrors the real failure: the agent advertised authMethods and ended the
+    // turn empty, which the ACP layer reports as ACP_EMPTY_TURN_NEEDS_AUTH.
+    let scripted_agent = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![vec![
+            AgentStreamEvent::Tips(TipsEventData {
+                content: String::new(),
+                tip_type: TipType::Info,
+                code: Some("ACP_EMPTY_TURN_NEEDS_AUTH".into()),
+                params: None,
+                supersedes_key: None,
+            }),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ]],
+    ));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    svc.send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    // The soft hint must not be promoted to an availability failure: the
+    // session runs through the enabled bridge, so the CLI's sign-in is
+    // irrelevant. A successful turn records success instead.
+    assert!(feedback.failures.lock().unwrap().is_empty());
+    assert_eq!(
+        feedback.successes.lock().unwrap().clone(),
+        vec![("user_1".to_owned(), "agent-bridged-empty-turn".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn empty_turn_auth_hint_still_records_auth_required_without_bridge() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let feedback = Arc::new(RecordingAvailabilityFeedback::default());
+    svc.with_agent_availability_feedback(feedback.clone());
+
+    let mut create_req = make_create_req();
+    create_req.name = Some("Unbridged Empty Turn Conversation".into());
+    create_req.source = Some(ConversationSource::DreamUi);
+    create_req.extra = json!({
+        "backend": "claude",
+        "agent_id": "agent-unbridged-empty-turn",
+        "agent_source": "custom",
+        "workspace": ensure_test_workspace_path()
+    });
+
+    let conv = svc.create("user_1", create_req).await.unwrap();
+
+    let scripted_agent = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![vec![
+            AgentStreamEvent::Tips(TipsEventData {
+                content: String::new(),
+                tip_type: TipType::Info,
+                code: Some("ACP_EMPTY_TURN_NEEDS_AUTH".into()),
+                params: None,
+                supersedes_key: None,
+            }),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ]],
+    ));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    svc.send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    // Without a bridge the CLI's sign-in is the only way to run, so the empty
+    // turn's auth hint still reflects "needs sign-in" into availability.
+    assert!(feedback.successes.lock().unwrap().is_empty());
+    let failures = feedback.failures.lock().unwrap().clone();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].agent_id, "agent-unbridged-empty-turn");
+    assert_eq!(failures[0].code, "auth_required");
 }
 
 #[tokio::test]

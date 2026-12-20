@@ -58,7 +58,7 @@ pub(crate) async fn not_signed_in_reason(meta: &AgentMetadata, bridges: Option<&
 
 /// A bridge is active when it is enabled and names a provider and model, the
 /// same condition the session launch uses to inject it.
-async fn bridge_active(bridges: Option<&BridgeConfigRepos>, backend: &str) -> bool {
+pub(super) async fn bridge_active(bridges: Option<&BridgeConfigRepos>, backend: &str) -> bool {
     let Some(repos) = bridges else {
         return false;
     };

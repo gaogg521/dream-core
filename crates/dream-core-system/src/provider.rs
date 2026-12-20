@@ -3,21 +3,60 @@ use std::sync::Arc;
 
 use dream_core_api_types::{CreateProviderRequest, ProviderKeyStatus, ProviderResponse, UpdateProviderRequest};
 use dream_core_common::{decrypt_string, encrypt_string};
-use dream_core_db::{CreateProviderParams, IProviderRepository, UpdateProviderParams, models::Provider};
+use dream_core_db::{
+    CreateProviderParams, IClaudeBridgeConfigRepository, ICodexBridgeConfigRepository, IProviderRepository,
+    UpdateProviderParams, models::Provider,
+};
 use serde::de::DeserializeOwned;
 
 use crate::error::SystemError;
+
+/// Repos needed to default the built-in Claude/Codex bridges after a provider
+/// changes. Wired by the app; `None` in tests.
+#[derive(Clone)]
+pub struct BridgeDefaultsRepos {
+    pub codex: Arc<dyn ICodexBridgeConfigRepository>,
+    pub claude: Arc<dyn IClaudeBridgeConfigRepository>,
+}
 
 /// Business logic for model provider CRUD with API key encryption/masking.
 #[derive(Clone)]
 pub struct ProviderService {
     repo: Arc<dyn IProviderRepository>,
     encryption_key: [u8; 32],
+    bridge_defaults: Option<BridgeDefaultsRepos>,
 }
 
 impl ProviderService {
     pub fn new(repo: Arc<dyn IProviderRepository>, encryption_key: [u8; 32]) -> Self {
-        Self { repo, encryption_key }
+        Self {
+            repo,
+            encryption_key,
+            bridge_defaults: None,
+        }
+    }
+
+    /// Let a provider change default the built-in bridges when they were never
+    /// configured, so adding a model is enough to make Claude Code / Codex
+    /// usable without a CLI sign-in.
+    pub fn with_bridge_defaults(mut self, repos: BridgeDefaultsRepos) -> Self {
+        self.bridge_defaults = Some(repos);
+        self
+    }
+
+    async fn apply_bridge_defaults(&self) {
+        let Some(repos) = &self.bridge_defaults else {
+            return;
+        };
+        if let Err(error) = dream_core_db::ensure_default_bridge_configs(
+            self.repo.as_ref(),
+            repos.codex.as_ref(),
+            repos.claude.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(error = %error, "provider: failed to apply default bridge configs");
+        }
     }
 
     /// List all providers on this deployment with their plaintext API keys.
@@ -79,6 +118,7 @@ impl ProviderService {
         };
 
         let row = self.repo.create(params).await?;
+        self.apply_bridge_defaults().await;
         self.row_to_response(row)
     }
 
@@ -140,6 +180,7 @@ impl ProviderService {
         };
 
         let row = self.repo.update(user_id, id, params).await?;
+        self.apply_bridge_defaults().await;
         self.row_to_response(row)
     }
 

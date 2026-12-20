@@ -612,8 +612,16 @@ impl ConversationTurnOrchestrator {
             };
 
             // Track the final attempt's auth signal so the post-loop availability
-            // write-back can reflect "needs sign-in" (last iteration wins).
-            auth_failure = terminal_is_auth_failure(&attempt_result.outcome);
+            // write-back can reflect "needs sign-in" (last iteration wins). A
+            // bridged session runs through the user's own provider, so the CLI's
+            // sign-in state is irrelevant: its empty-turn auth hint must not be
+            // promoted to an availability failure.
+            let bridge_active = attempt_result.outcome.attempt.needs_auth
+                && self
+                    .service
+                    .agent_bridge_active(&input.user_id, availability_agent_id(&input.build_options).as_deref())
+                    .await;
+            auth_failure = terminal_is_auth_failure(&attempt_result.outcome, bridge_active);
 
             let lifecycle = runtime_state.lifecycle_for(&conv_id);
             if !attempt_result.outcome.terminal.is_error() {
@@ -833,8 +841,13 @@ fn availability_agent_id(options: &BuildTaskOptions) -> Option<String> {
 /// showed it online. Non-auth outcomes — generic empty turns, billing,
 /// rate-limit, context, network — are deliberately excluded so we don't flip an
 /// agent to unavailable for transient or unrelated failures.
-fn terminal_is_auth_failure(outcome: &RelayOutcome) -> bool {
-    if outcome.attempt.needs_auth {
+fn terminal_is_auth_failure(outcome: &RelayOutcome, bridge_active: bool) -> bool {
+    // An enabled bridge runs the session through the user's own provider, so
+    // the CLI's sign-in state is irrelevant: the empty-turn auth hint (which
+    // only says the agent advertised a login method) must not be promoted to
+    // an availability failure for such an agent. Explicit auth error codes
+    // still count — those can be the bridge provider's own credentials.
+    if outcome.attempt.needs_auth && !bridge_active {
         return true;
     }
     matches!(
@@ -1481,39 +1494,63 @@ mod tests {
 
     #[test]
     fn needs_auth_empty_turn_is_auth_failure() {
-        assert!(terminal_is_auth_failure(&finish_outcome(true)));
+        assert!(terminal_is_auth_failure(&finish_outcome(true), false));
+    }
+
+    #[test]
+    fn needs_auth_empty_turn_is_not_auth_failure_with_active_bridge() {
+        // A bridged session runs through the user's own provider, so the CLI's
+        // sign-in state is irrelevant: the empty-turn hint must not flip the
+        // agent to unavailable. The user already signed in / enabled the bridge.
+        assert!(!terminal_is_auth_failure(&finish_outcome(true), true));
     }
 
     #[test]
     fn plain_finish_is_not_auth_failure() {
         // A generic empty turn (or any normal finish) must NOT flip availability.
-        assert!(!terminal_is_auth_failure(&finish_outcome(false)));
+        assert!(!terminal_is_auth_failure(&finish_outcome(false), false));
     }
 
     #[test]
     fn explicit_auth_error_codes_are_auth_failure() {
-        assert!(terminal_is_auth_failure(&error_outcome(
-            AgentErrorCode::UserAgentAuthRequired
-        )));
-        assert!(terminal_is_auth_failure(&error_outcome(
-            AgentErrorCode::UserLlmProviderAuthFailed
-        )));
-        assert!(terminal_is_auth_failure(&error_outcome(
-            AgentErrorCode::UserLlmProviderAwsSsoExpired
-        )));
+        assert!(terminal_is_auth_failure(
+            &error_outcome(AgentErrorCode::UserAgentAuthRequired),
+            false
+        ));
+        assert!(terminal_is_auth_failure(
+            &error_outcome(AgentErrorCode::UserLlmProviderAuthFailed),
+            false
+        ));
+        assert!(terminal_is_auth_failure(
+            &error_outcome(AgentErrorCode::UserLlmProviderAwsSsoExpired),
+            false
+        ));
+    }
+
+    #[test]
+    fn explicit_auth_error_codes_still_count_with_active_bridge() {
+        // The bridge only replaces the CLI's account, not the provider's own
+        // credentials: an explicit auth error is a real failure either way.
+        assert!(terminal_is_auth_failure(
+            &error_outcome(AgentErrorCode::UserLlmProviderAuthFailed),
+            true
+        ));
     }
 
     #[test]
     fn non_auth_errors_are_not_auth_failure() {
-        assert!(!terminal_is_auth_failure(&error_outcome(
-            AgentErrorCode::UnknownUpstreamError
-        )));
-        assert!(!terminal_is_auth_failure(&error_outcome(
-            AgentErrorCode::UserLlmProviderRateLimited
-        )));
-        assert!(!terminal_is_auth_failure(&error_outcome(
-            AgentErrorCode::UserLlmProviderBillingRequired
-        )));
+        assert!(!terminal_is_auth_failure(
+            &error_outcome(AgentErrorCode::UnknownUpstreamError),
+            false
+        ));
+        assert!(!terminal_is_auth_failure(
+            &error_outcome(AgentErrorCode::UserLlmProviderRateLimited),
+            false
+        ));
+        assert!(!terminal_is_auth_failure(
+            &error_outcome(AgentErrorCode::UserLlmProviderBillingRequired),
+            false
+        ));
     }
     #[test]
     fn a_failed_attempt_is_traced_with_its_error_not_folded_away() {

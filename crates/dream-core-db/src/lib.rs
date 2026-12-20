@@ -2,6 +2,7 @@
 
 //! SQLite database layer: init, migrations, repository traits, and implementations.
 mod agent_binding;
+mod bridge_defaults;
 mod database;
 mod dialect;
 mod encryption_migration;
@@ -22,6 +23,7 @@ pub use agent_binding::{
     AgentBindingResolution, binding_resolution_for_agent, resolve_agent_binding, resolve_agent_binding_for_user,
     resolve_agent_binding_from_rows, runtime_backend_for_agent,
 };
+pub use bridge_defaults::{BridgeDefaults, ensure_default_bridge_configs};
 pub use database::{
     DATABASE_NEWER_THAN_APP_STAGE, Database, DatabaseInitError, DatabaseInitOptions, init_database,
     init_database_memory, init_database_staged, init_database_staged_with_options, init_database_with_options,
@@ -50,7 +52,7 @@ pub use postgres::{PgDatabase, init_database_postgres};
 pub use repository::channel::UpdatePluginStatusParams;
 pub use repository::conversation::{
     ConversationFilters, ConversationRowUpdate, MessagePageCursor, MessagePageDirection, MessagePageParams,
-    MessagePageResult, MessageRowUpdate, MessageSearchRow, StaleRuntimeMessageRow,
+    MessagePageResult, MessageRowUpdate, MessageSearchRow, MessageSearchScope, StaleRuntimeMessageRow,
 };
 pub use repository::cron::{
     ClaimCronRunParams, CronRunClaimResult, FinishCronRunParams, RecoverableCronRun, UpdateCronJobParams,

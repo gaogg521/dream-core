@@ -9,7 +9,8 @@ use crate::models::{
 };
 use crate::repository::conversation::{
     ConversationFilters, ConversationRowUpdate, IConversationRepository, MessagePageCursor, MessagePageDirection,
-    MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow, StaleRuntimeMessageRow,
+    MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow, MessageSearchScope,
+    StaleRuntimeMessageRow,
 };
 
 /// Bump `conversations.updated_at` so the conversation-list sort
@@ -1165,19 +1166,44 @@ impl IConversationRepository for SqliteConversationRepository {
         page: u32,
         page_size: u32,
     ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
+        self.search_messages_scoped(user_id, keyword, MessageSearchScope::All, page, page_size)
+            .await
+    }
+
+    async fn search_messages_scoped(
+        &self,
+        user_id: &str,
+        keyword: &str,
+        scope: MessageSearchScope,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
         let effective_page = if page == 0 { 1 } else { page };
         let effective_size = if page_size == 0 { 20 } else { page_size };
         let offset = (effective_page - 1) * effective_size;
         let fetch_limit = effective_size + 1;
 
         let like_pattern = format!("%{keyword}%");
+        // `None` covers both sides. Only readable text is searched: internal
+        // blocks (thinking, tool calls) and hidden context injections are not
+        // conversation content, and searching them buries the answers users
+        // are actually looking for.
+        let position = match scope {
+            MessageSearchScope::All => None,
+            MessageSearchScope::Questions => Some("right"),
+            MessageSearchScope::Answers => Some("left"),
+        };
 
         let count_row: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM messages m \
              INNER JOIN conversations c ON m.conversation_id = c.id \
-             WHERE c.user_id = ? AND m.content LIKE ?",
+             WHERE c.user_id = ? AND m.hidden = 0 AND m.type = 'text' \
+               AND (? IS NULL OR m.position = ?) \
+               AND m.content LIKE ?",
         )
         .bind(user_id)
+        .bind(position)
+        .bind(position)
         .bind(&like_pattern)
         .fetch_one(&self.pool)
         .await?;
@@ -1203,11 +1229,15 @@ impl IConversationRepository for SqliteConversationRepository {
                 c.updated_at AS conversation_updated_at \
              FROM messages m \
              INNER JOIN conversations c ON m.conversation_id = c.id \
-             WHERE c.user_id = ? AND m.content LIKE ? \
+             WHERE c.user_id = ? AND m.hidden = 0 AND m.type = 'text' \
+               AND (? IS NULL OR m.position = ?) \
+               AND m.content LIKE ? \
              ORDER BY m.created_at DESC \
              LIMIT ? OFFSET ?",
         )
         .bind(user_id)
+        .bind(position)
+        .bind(position)
         .bind(&like_pattern)
         .bind(fetch_limit)
         .bind(offset)
@@ -2601,6 +2631,66 @@ mod tests {
         assert_eq!(result.items.len(), 2);
         assert_eq!(result.total, 5);
         assert!(result.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_messages_scope_filters_questions_answers_and_noise() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+
+        let mut question = sample_message(&conv.id);
+        question.content = r#"{"content":"question alpha"}"#.to_string();
+        repo.insert_message(&conv.user_id, &question).await.unwrap();
+
+        let mut answer = sample_message(&conv.id);
+        answer.id = dream_core_common::generate_prefixed_id("msg");
+        answer.position = Some("left".to_string());
+        answer.content = r#"{"content":"answer beta"}"#.to_string();
+        repo.insert_message(&conv.user_id, &answer).await.unwrap();
+
+        // Hidden context injections and internal blocks must not surface.
+        let mut hidden = sample_message(&conv.id);
+        hidden.id = dream_core_common::generate_prefixed_id("msg");
+        hidden.hidden = true;
+        hidden.content = r#"{"content":"hidden gamma"}"#.to_string();
+        repo.insert_message(&conv.user_id, &hidden).await.unwrap();
+
+        let mut thinking = sample_message(&conv.id);
+        thinking.id = dream_core_common::generate_prefixed_id("msg");
+        thinking.r#type = "thinking".to_string();
+        thinking.position = Some("left".to_string());
+        thinking.content = r#"{"content":"thinking delta"}"#.to_string();
+        repo.insert_message(&conv.user_id, &thinking).await.unwrap();
+
+        let all = repo
+            .search_messages_scoped(SYSTEM_USER_ID, "alpha", MessageSearchScope::All, 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(all.total, 1, "questions are searchable in the default scope");
+
+        let answers = repo
+            .search_messages_scoped(SYSTEM_USER_ID, "beta", MessageSearchScope::Answers, 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(answers.total, 1, "answers are searchable in the answers scope");
+
+        let questions = repo
+            .search_messages_scoped(SYSTEM_USER_ID, "beta", MessageSearchScope::Questions, 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(questions.total, 0, "answers are excluded from the questions scope");
+
+        for noise in ["gamma", "delta"] {
+            let result = repo
+                .search_messages_scoped(SYSTEM_USER_ID, noise, MessageSearchScope::All, 1, 20)
+                .await
+                .unwrap();
+            assert_eq!(
+                result.total, 0,
+                "hidden context and internal blocks must not be searchable"
+            );
+        }
     }
 
     // ── Filters tests ───────────────────────────────────────────────

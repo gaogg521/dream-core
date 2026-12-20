@@ -230,6 +230,20 @@ pub trait IConversationRepository: Send + Sync {
         page_size: u32,
     ) -> Result<PaginatedResult<MessageSearchRow>, DbError>;
 
+    /// Scoped search: `All` covers questions and answers, `Questions` /
+    /// `Answers` restrict to one side. Defaults to the unscoped search for
+    /// repositories that have not implemented the filter.
+    async fn search_messages_scoped(
+        &self,
+        user_id: &str,
+        keyword: &str,
+        _scope: MessageSearchScope,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
+        self.search_messages(user_id, keyword, page, page_size).await
+    }
+
     /// Returns persisted conversation artifacts ordered by `created_at`.
     async fn list_artifacts(
         &self,
@@ -388,6 +402,18 @@ pub struct MessageRowUpdate {
     pub content: Option<String>,
     pub status: Option<Option<String>>,
     pub hidden: Option<bool>,
+}
+
+/// Which message blocks a history search covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MessageSearchScope {
+    /// Questions and answers — the conversation's readable text.
+    #[default]
+    All,
+    /// User prompts only.
+    Questions,
+    /// Assistant replies only.
+    Answers,
 }
 
 /// A single result row from cross-conversation message search.

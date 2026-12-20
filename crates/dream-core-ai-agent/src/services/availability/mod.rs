@@ -28,6 +28,11 @@ pub trait AgentAvailabilityFeedbackPort: Send + Sync {
         code: &str,
         message: &str,
     ) -> Result<(), AgentError>;
+    /// Whether `agent_id` runs through an enabled bridge. A bridged session
+    /// uses the user's own provider, so the CLI's sign-in state is irrelevant —
+    /// the session write-back must not promote an empty turn's auth hint to an
+    /// availability failure for such an agent.
+    async fn bridge_active(&self, user_id: &str, agent_id: &str) -> bool;
 }
 
 struct AvailabilitySnapshot {
@@ -427,13 +432,26 @@ impl AgentAvailabilityFeedbackPort for AgentAvailabilityService {
     ) -> Result<(), AgentError> {
         AgentAvailabilityService::record_session_failure(self, user_id, agent_id, code, message).await
     }
+
+    async fn bridge_active(&self, user_id: &str, agent_id: &str) -> bool {
+        let Some(bridges) = self.bridges.as_ref() else {
+            return false;
+        };
+        let Ok(Some(meta)) = self.registry.get_for_user(user_id, agent_id).await else {
+            return false;
+        };
+        builtin_auth::bridge_active(Some(bridges), meta.backend.as_deref().unwrap_or_default()).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use super::{AgentAvailabilityService, explicit_probe_args, probe_dream_engine_provider_readiness, run_probe};
+    use super::{
+        AgentAvailabilityFeedbackPort, AgentAvailabilityService, BridgeConfigRepos, explicit_probe_args,
+        probe_dream_engine_provider_readiness, run_probe,
+    };
     use crate::registry::AgentRegistry;
     use dream_core_api_types::{
         AgentHandshake, AgentManagementStatus, AgentMetadata, AgentSnapshotCheckKind, AgentSnapshotCheckStatus,
@@ -441,8 +459,9 @@ mod tests {
     };
     use dream_core_common::AgentType;
     use dream_core_db::{
-        CreateProviderParams, IAgentMetadataRepository, IProviderRepository, SqliteAgentMetadataRepository,
-        SqliteProviderRepository, UpsertAgentMetadataParams, init_database_memory,
+        CreateProviderParams, IAgentMetadataRepository, IClaudeBridgeConfigRepository, ICodexBridgeConfigRepository,
+        IProviderRepository, SqliteAgentMetadataRepository, SqliteClaudeBridgeConfigRepository,
+        SqliteCodexBridgeConfigRepository, SqliteProviderRepository, UpsertAgentMetadataParams, init_database_memory,
     };
 
     const TEST_USER_ID: &str = "system_default_user";
@@ -467,6 +486,66 @@ mod tests {
             is_full_url: false,
             managed_by: None,
         }
+    }
+
+    #[tokio::test]
+    async fn bridge_active_reflects_the_enabled_bridge_config() {
+        let db = init_database_memory().await.unwrap();
+        let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+
+        for (id, backend) in [("agent-codex", "codex"), ("agent-claude", "claude")] {
+            repo.upsert(&UpsertAgentMetadataParams {
+                id,
+                icon: None,
+                name: "Bridge Agent",
+                name_i18n: None,
+                description: None,
+                description_i18n: None,
+                backend: Some(backend),
+                agent_type: "acp",
+                agent_source: "custom",
+                agent_source_info: Some(r#"{"binary_name":"cargo"}"#),
+                enabled: true,
+                command: Some("cargo"),
+                args: Some("[]"),
+                env: Some("[]"),
+                native_skills_dirs: None,
+                behavior_policy: None,
+                yolo_id: None,
+                agent_capabilities: None,
+                auth_methods: None,
+                config_options: None,
+                available_modes: None,
+                available_models: None,
+                available_commands: None,
+                sort_order: 100,
+            })
+            .await
+            .unwrap();
+        }
+
+        let codex: Arc<dyn ICodexBridgeConfigRepository> =
+            Arc::new(SqliteCodexBridgeConfigRepository::new(db.pool().clone()));
+        codex
+            .upsert(true, Some("provider-1"), Some("model-1"), "token")
+            .await
+            .unwrap();
+        let claude: Arc<dyn IClaudeBridgeConfigRepository> =
+            Arc::new(SqliteClaudeBridgeConfigRepository::new(db.pool().clone()));
+
+        let registry = AgentRegistry::new(repo);
+        registry.hydrate().await.unwrap();
+
+        let provider_repo: Arc<dyn IProviderRepository> = Arc::new(SqliteProviderRepository::new(db.pool().clone()));
+        let service = AgentAvailabilityService::new(registry, provider_repo)
+            .with_bridge_configs(BridgeConfigRepos { codex, claude });
+
+        // The session write-back consults this before promoting an empty turn's
+        // auth hint to an availability failure.
+        assert!(service.bridge_active(TEST_USER_ID, "agent-codex").await);
+        // No claude bridge row configured → the CLI's sign-in still matters.
+        assert!(!service.bridge_active(TEST_USER_ID, "agent-claude").await);
+        assert!(!service.bridge_active(TEST_USER_ID, "missing-agent").await);
     }
 
     #[tokio::test]

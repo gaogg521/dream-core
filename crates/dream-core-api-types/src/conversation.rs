@@ -325,6 +325,9 @@ pub struct SearchMessagesQuery {
     pub keyword: String,
     pub page: Option<u32>,
     pub page_size: Option<u32>,
+    /// `all` (default), `questions`, or `answers`.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 // ── Response types ─────────────────────────────────────────────────

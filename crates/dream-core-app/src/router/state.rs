@@ -366,6 +366,22 @@ pub async fn build_module_states(
         codex: Arc::new(SqliteCodexBridgeConfigRepository::new(pool.clone())),
         claude: Arc::new(SqliteClaudeBridgeConfigRepository::new(pool)),
     };
+    // Default the built-in bridges to the user's own model when they were never
+    // configured, so Claude Code / Codex work without a CLI sign-in. An
+    // explicit choice (enabled or disabled) is never overwritten.
+    match dream_core_db::ensure_default_bridge_configs(
+        provider_repo.as_ref(),
+        bridges.codex.as_ref(),
+        bridges.claude.as_ref(),
+    )
+    .await
+    {
+        Ok(applied) if applied.codex.is_some() || applied.claude.is_some() => {
+            tracing::info!(?applied, "startup: default bridge configs applied");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "startup: failed to apply default bridge configs"),
+    }
     let agent_service = AgentService::new(
         services.agent_registry.clone(),
         services.event_bus.clone(),
@@ -535,10 +551,15 @@ pub fn build_system_state(services: &AppServices) -> SystemRouterState {
         ClientPrefService::with_keep_awake_controller_without_restore(client_pref_repo, keep_awake_controller)
     };
 
+    let bridge_defaults = dream_core_system::BridgeDefaultsRepos {
+        codex: Arc::new(SqliteCodexBridgeConfigRepository::new(pool.clone())),
+        claude: Arc::new(SqliteClaudeBridgeConfigRepository::new(pool.clone())),
+    };
     SystemRouterState {
         settings_service: SettingsService::new(Arc::new(SqliteSettingsRepository::new(pool.clone()))),
         client_pref_service,
-        provider_service: ProviderService::new(provider_repo.clone(), encryption_key),
+        provider_service: ProviderService::new(provider_repo.clone(), encryption_key)
+            .with_bridge_defaults(bridge_defaults),
         managed_provider_sync: Some(Arc::new(dream_core_system::managed_provider::ManagedProviderSync::new(
             provider_repo.clone(),
             encryption_key,

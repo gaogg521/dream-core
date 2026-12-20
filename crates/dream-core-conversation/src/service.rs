@@ -42,8 +42,8 @@ use dream_core_db::{
     AgentBindingResolution, ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, IAcpSessionRepository,
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantPreferenceRepository, IConversationRepository, IMcpServerRepository, MessagePageCursor,
-    MessagePageDirection, MessagePageParams, SaveRuntimeStateParams, UpsertConversationAssistantSnapshotParams,
-    resolve_agent_binding_from_rows,
+    MessagePageDirection, MessagePageParams, MessageSearchScope, SaveRuntimeStateParams,
+    UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
 };
 use dream_core_extension::AssistantRuleDispatcher;
 use dream_core_mcp::{AcpMcpCapabilities, parse_acp_mcp_capabilities};
@@ -938,6 +938,16 @@ impl ConversationService {
             .read()
             .ok()
             .and_then(|guard| guard.as_ref().cloned())
+    }
+
+    /// Whether `agent_id` runs through an enabled bridge, which makes the CLI's
+    /// sign-in irrelevant. Thin wrapper so the turn orchestrator can consult the
+    /// availability port without unwrapping it itself.
+    pub(crate) async fn agent_bridge_active(&self, user_id: &str, agent_id: Option<&str>) -> bool {
+        let (Some(feedback), Some(agent_id)) = (self.agent_availability_feedback(), agent_id) else {
+            return false;
+        };
+        feedback.bridge_active(user_id, agent_id).await
     }
 
     pub(crate) fn runtime_persistence(&self) -> RuntimePersistenceCoordinator {
@@ -3677,10 +3687,23 @@ impl ConversationService {
 
         let page = query.page.unwrap_or(1);
         let page_size = query.page_size.unwrap_or(20);
+        // `all` (the default) searches the conversation's readable text — both
+        // questions and answers — and excludes internal blocks and hidden
+        // context, so a match is something the user can actually read.
+        let scope = match query.scope.as_deref() {
+            None | Some("all") => MessageSearchScope::All,
+            Some("questions") => MessageSearchScope::Questions,
+            Some("answers") => MessageSearchScope::Answers,
+            Some(other) => {
+                return Err(ConversationError::BadRequest {
+                    reason: format!("unknown search scope '{other}'"),
+                });
+            }
+        };
 
         let result = self
             .conversation_repo
-            .search_messages(user_id, &query.keyword, page, page_size)
+            .search_messages_scoped(user_id, &query.keyword, scope, page, page_size)
             .await?;
 
         let items = result
