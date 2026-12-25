@@ -340,3 +340,21 @@ async fn the_first_touch_alarm_is_addressed_to_the_user_who_made_the_call() {
         "a host already announced must not announce again"
     );
 }
+
+#[tokio::test]
+async fn standalone_exclusions_are_loaded_without_an_allowlist() {
+    let fx = fixture(Some(r#"{"blockedHosts":["example.org"]}"#)).await;
+    let denied = fx
+        .gate
+        .check(USER, "open https://sub.example.org/", true, false)
+        .await
+        .unwrap();
+    assert!(denied.unwrap().contains("sub.example.org"));
+    assert!(
+        fx.gate
+            .check(USER, "open https://example.net/", true, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

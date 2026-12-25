@@ -533,6 +533,16 @@ async fn get_local_tool_policy(
     Ok(Json(ApiResponse::ok(load_local_tool_policy(&state, &user.id).await)))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalPolicyUpdate {
+    #[serde(flatten)]
+    policy: crate::tool_security::LocalToolPolicy,
+    // Older clients do not send exclusions. Preserve them on a legacy save.
+    #[serde(default)]
+    blocked_hosts: Option<Vec<String>>,
+}
+
 /// Set the rules this machine's own user wants, and remember them.
 ///
 /// Both halves matter: the in-memory copy is what the tool-call gate reads on
@@ -546,9 +556,16 @@ async fn get_local_tool_policy(
 async fn set_local_tool_policy(
     State(state): State<SystemRouterState>,
     Extension(user): Extension<CurrentUser>,
-    body: Result<Json<crate::tool_security::LocalToolPolicy>, JsonRejection>,
+    body: Result<Json<LocalPolicyUpdate>, JsonRejection>,
 ) -> Result<Json<ApiResponse<crate::tool_security::LocalToolPolicy>>, ApiError> {
-    let Json(policy) = body.map_err(ApiError::from)?;
+    let Json(LocalPolicyUpdate {
+        mut policy,
+        blocked_hosts,
+    }) = body.map_err(ApiError::from)?;
+    policy.blocked_hosts = match blocked_hosts {
+        Some(hosts) => hosts,
+        None => load_local_tool_policy(&state, &user.id).await.blocked_hosts,
+    };
     let stored = serde_json::to_value(&policy)
         .map_err(|e| ApiError::Internal(format!("could not serialize the tool policy: {e}")))?;
     let mut update = dream_core_api_types::UpdateClientPreferencesRequest::new();
@@ -870,4 +887,23 @@ async fn ensure_node_runtime(
         .ensure_node_runtime_for_user(&user.id, req.scope)
         .await?;
     Ok(Json(ApiResponse::ok(result)))
+}
+
+#[cfg(test)]
+mod local_policy_update_tests {
+    use super::LocalPolicyUpdate;
+
+    #[test]
+    fn distinguish_legacy_saves_from_explicitly_clearing_exclusions() {
+        let legacy: LocalPolicyUpdate = serde_json::from_str(r#"{"allowedHosts":["example.org"]}"#).unwrap();
+        assert!(legacy.blocked_hosts.is_none());
+        assert_eq!(legacy.policy.allowed_hosts, ["example.org"]);
+        let cleared: LocalPolicyUpdate = serde_json::from_str(r#"{"blockedHosts":[]}"#).unwrap();
+        assert_eq!(cleared.blocked_hosts, Some(vec![]));
+        let changed: LocalPolicyUpdate =
+            serde_json::from_str(r#"{"blockedHosts":["example.org"],"blockedCommandPatterns":["example command"]}"#)
+                .unwrap();
+        assert_eq!(changed.blocked_hosts.unwrap(), ["example.org"]);
+        assert_eq!(changed.policy.blocked_command_patterns, ["example command"]);
+    }
 }

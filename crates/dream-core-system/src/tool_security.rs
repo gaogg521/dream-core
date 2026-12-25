@@ -123,6 +123,9 @@ pub struct LocalToolPolicy {
     /// Hosts the agent may reach from this machine. Empty = no restriction.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    /// Additional local exclusions. Never reinterpret existing allowlists.
+    #[serde(default)]
+    pub blocked_hosts: Vec<String>,
     /// Extra command substrings to refuse, case-insensitively.
     ///
     /// Separate from the company list so a sync cannot drop the user's own
@@ -134,7 +137,7 @@ pub struct LocalToolPolicy {
 impl LocalToolPolicy {
     /// Whether this policy would demand anything at all.
     pub fn is_permissive(&self) -> bool {
-        self.allowed_hosts.is_empty() && self.blocked_command_patterns.is_empty()
+        self.allowed_hosts.is_empty() && self.blocked_hosts.is_empty() && self.blocked_command_patterns.is_empty()
     }
 }
 
@@ -335,6 +338,16 @@ impl ToolSecurityService {
             return Some(format!("blocked by your own tool rules (matches '{}')", pattern.trim()));
         }
 
+        if !local.blocked_hosts.is_empty()
+            && let Some(host) = hosts_in_text(command_text)
+                .into_iter()
+                .find(|host| host_is_allowed(host, &local.blocked_hosts))
+        {
+            return Some(format!(
+                "blocked by your own tool rules: host '{host}' is on the blocked list."
+            ));
+        }
+
         if let Some(host) = first_disallowed_host(command_text, &local.allowed_hosts) {
             return Some(format!(
                 "blocked by your own tool rules: host '{host}' is not on the allowed list. \
@@ -521,6 +534,37 @@ mod tests {
     // ── The machine's own policy ────────────────────────────────────────
 
     #[test]
+    fn local_exclusions_are_opt_in_and_include_subdomains() {
+        let svc = ToolSecurityService::new();
+        let command = "open https://other.test https://sub.example.org/path";
+        assert!(svc.check(command, true).is_none());
+        svc.set_local_policy(LocalToolPolicy {
+            blocked_hosts: hosts(&["Example.ORG."]),
+            ..LocalToolPolicy::default()
+        });
+        assert!(svc.check(command, true).unwrap().contains("sub.example.org"));
+        assert!(svc.check("open https://example.org", true).is_some());
+        assert!(svc.check("open https://notexample.org", true).is_none());
+        assert!(svc.check("open https://other.test", true).is_none());
+    }
+
+    #[test]
+    fn local_exclusions_narrow_legacy_allowlists() {
+        let mut policy: LocalToolPolicy = serde_json::from_str(r#"{"allowedHosts":["example.org"]}"#).unwrap();
+        assert!(policy.blocked_hosts.is_empty());
+        policy.blocked_hosts = hosts(&["private.example.org"]);
+        assert_eq!(
+            serde_json::to_value(&policy).unwrap()["blockedHosts"][0],
+            "private.example.org"
+        );
+        let svc = ToolSecurityService::new();
+        svc.set_local_policy(policy);
+        assert!(svc.check("open https://private.example.org", true).is_some());
+        assert!(svc.check("open https://public.example.org", true).is_none());
+        assert!(svc.check("open https://other.test", true).is_some());
+    }
+
+    #[test]
     fn a_standalone_machine_can_now_set_a_rule_of_its_own() {
         // This is the gap: the gate has always run on every tool call, but
         // until now only an enterprise sync could put a rule into it.
@@ -528,6 +572,7 @@ mod tests {
         svc.set_local_policy(LocalToolPolicy {
             allowed_hosts: hosts(&["bilibili.com"]),
             blocked_command_patterns: hosts(&["kimi-webbridge"]),
+            ..LocalToolPolicy::default()
         });
 
         let refusal = svc
