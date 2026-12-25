@@ -107,14 +107,9 @@ pub(super) fn engine_runtime_error_summary(error: &DreamEngineAgentError) -> Dre
 fn dream_engine_provider_error_to_send_error(error: &ProviderError, detail: String) -> AgentSendError {
     match error {
         ProviderError::Api { status, .. } => dream_engine_provider_status_to_send_error(*status, detail),
-        ProviderError::RateLimited { body, .. } => provider_send_error(
-            "The model provider rate limited the request",
-            AgentErrorCode::UserLlmProviderRateLimited,
-            append_provider_body(detail, body.as_deref()),
-            true,
-            AgentErrorResolutionKind::Retry,
-            None,
-        ),
+        ProviderError::RateLimited { body, .. } => {
+            dream_engine_provider_status_to_send_error(429, append_provider_body(detail, body.as_deref()))
+        }
         ProviderError::PromptTooLong(_) => provider_send_error(
             "The request is too large for the configured model context window",
             AgentErrorCode::UserLlmProviderContextTooLarge,
@@ -164,7 +159,25 @@ fn dream_engine_provider_status_to_send_error(status: u16, detail: String) -> Ag
     // two send the user somewhere completely different. Check the wording (and
     // the broker's `quota_exhausted` code) first, for any status, so 402 / 403
     // / 429 for the same condition all land in the same place.
-    if looks_like_spent_allowance(&detail.to_ascii_lowercase()) {
+    // Some gateways append an encoded copy of the user's request to the error.
+    // Never classify or persist that payload as part of the diagnostic.
+    let mut detail = detail;
+    if let Some(start) = detail.find("req_body=") {
+        detail.truncate(start);
+    }
+    let lower = detail.to_ascii_lowercase();
+    // An upstream retirement can be wrapped in a gateway 502.
+    if lower.contains("unavailablemodel") || lower.contains("model has been deprecated and is no longer available") {
+        return provider_send_error(
+            "The selected model is no longer available",
+            AgentErrorCode::UserLlmProviderModelNotFound,
+            detail,
+            false,
+            AgentErrorResolutionKind::ChangeModel,
+            Some(AgentErrorResolutionTarget::ProviderSettings),
+        );
+    }
+    if looks_like_spent_allowance(&lower) || lower.contains("insufficient_quota") {
         return provider_send_error(
             "The model key's spending allowance is used up",
             AgentErrorCode::UserLlmProviderQuotaExhausted,

@@ -13,26 +13,34 @@ fn dream_engine_structured_malformed_tool_call_error_is_provider_error() {
 }
 
 #[test]
-fn dream_engine_provider_rate_limited_appends_response_body_to_detail() {
+fn dream_engine_provider_rate_limited_reports_exhausted_quota() {
     let error = DreamEngineAgentError::Provider(ProviderError::RateLimited {
         retry_after_ms: 5000,
         body: Some(r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#.to_owned()),
     });
     let send_error = engine_error_to_send_error(&error);
 
-    assert_eq!(send_error.code(), Some(AgentErrorCode::UserLlmProviderRateLimited));
-    let detail = send_error
-        .stream_error()
-        .detail
-        .as_deref()
-        .expect("rate-limited errors must carry a detail");
+    assert_eq!(send_error.code(), Some(AgentErrorCode::UserLlmProviderQuotaExhausted));
+    assert_eq!(send_error.stream_error().retryable, Some(false));
+    assert!(send_error.stream_error().detail.is_none());
+}
+
+#[test]
+fn temporary_rate_limit_preserves_retry_and_provider_hint() {
+    let error = DreamEngineAgentError::Provider(ProviderError::RateLimited {
+        retry_after_ms: 5000,
+        body: Some(r#"{"error":{"code":"rate_limit_error","message":"too many requests"}}"#.to_owned()),
+    });
+    let result = engine_error_to_send_error(&error);
+    assert_eq!(result.code(), Some(AgentErrorCode::UserLlmProviderRateLimited));
+    assert_eq!(result.stream_error().retryable, Some(true));
     assert!(
-        detail.contains("Provider response: "),
-        "detail should include the provider body marker; got: {detail}"
-    );
-    assert!(
-        detail.contains("insufficient_quota"),
-        "detail should surface the raw provider signal; got: {detail}"
+        result
+            .stream_error()
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("too many requests")
     );
 }
 
@@ -303,4 +311,30 @@ async fn provider_read_timeout_is_summarised_apart_from_an_unreachable_host() {
         engine_runtime_error_summary(&unreachable).provider_error_class,
         Some("network")
     );
+}
+
+#[test]
+fn gateway_wrapped_model_retirement_requires_a_model_change() {
+    let error = DreamEngineAgentError::Provider(ProviderError::Api {
+        status: 502,
+        message: "backend error: status=400 UnavailableModel, req_body=private_payload".to_owned(),
+    });
+    let result = engine_error_to_send_error(&error);
+    assert_eq!(result.code(), Some(AgentErrorCode::UserLlmProviderModelNotFound));
+    assert_eq!(result.stream_error().retryable, Some(false));
+    assert!(
+        !result
+            .stream_error()
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("private_payload")
+    );
+}
+
+#[test]
+fn gateway_without_model_retirement_remains_retryable() {
+    let result = dream_engine_provider_status_to_send_error(502, "bad gateway".to_owned());
+    assert_eq!(result.code(), Some(AgentErrorCode::UserLlmProviderGatewayError));
+    assert_eq!(result.stream_error().retryable, Some(true));
 }
