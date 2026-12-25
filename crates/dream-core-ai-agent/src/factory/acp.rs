@@ -1047,6 +1047,9 @@ fn browser_runtime_env(name: &str) -> Vec<(String, String)> {
 }
 
 fn browser_runtime_env_from(name: &str, lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    // `aionui-browser` is the pre-rebrand legacy alias for `one-browser` (persisted
+    // MCP rows in old databases still carry it), not a second tool — an un-renamed
+    // row must still get the CDP env wired.
     if !matches!(name, "one-browser" | "aionui-browser" | "one-page-reader") {
         return Vec::new();
     }
