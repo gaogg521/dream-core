@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.115](https://github.com/gaogg521/dream-core/compare/v0.1.114...v0.1.115) (2026-12-25)
+
+
+### Bug Fixes
+
+* **acp:** codex 会话显式传入浏览器 MCP 所需的 CDP 端口与口令 ([ec99f33](https://github.com/gaogg521/dream-core/commit/ec99f33b54d03b02c615f4d869b44e58cb69db0c))
+* **ci:** brand_residue 抓到 acp.rs 的 aionui-browser 没有 deliberateness 标记 ([bd17f6e](https://github.com/gaogg521/dream-core/commit/bd17f6ed818a62e78ecbd69ee8d8f9d0d4883ba5))
+* **memory:** scope attachment turns to supplied files and skip bare continuations ([c92f901](https://github.com/gaogg521/dream-core/commit/c92f901d5c834ca51250b8d56cbaf9d76ff290f1))
+* 桥接不再误判未登录，默认启用桥接并收窄会话搜索 ([c65b378](https://github.com/gaogg521/dream-core/commit/c65b378287f65e78e8baba4eeb8d97acc799a90e))
+
 ## [0.1.114](https://github.com/gaogg521/dream-core/compare/v0.1.113...v0.1.114) (2026-12-18)
 
 
