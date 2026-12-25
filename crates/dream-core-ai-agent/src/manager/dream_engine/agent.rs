@@ -378,16 +378,27 @@ impl DreamEngineAgentManager {
     /// Without it the "recall my company memory in conversations" switch was
     /// true on the settings page and false in the product: the recall port was
     /// only ever consulted on the ACP path, and this is the default one.
-    async fn with_recalled_memory(&self, content: &str) -> String {
-        let query = content
+    async fn with_recalled_memory(&self, content: &str, has_attachments: bool) -> String {
+        // Never use a filename as a memory request or a search term.
+        let (text, has_attachments) = content
+            .rsplit_once(dream_core_common::constants::FILES_MARKER)
+            .map_or((content, has_attachments), |(text, _)| (text.trim_end(), true));
+        let query = text
             .rsplit_once("\n\n[SYSTEM NOTE: ")
             .filter(|(_, note)| {
                 note.ends_with(']')
                     && (note.starts_with("Continue in this conversation.")
                         || note.starts_with("Stay in this conversation"))
             })
-            .map_or(content, |(user_text, _)| user_text);
+            .map_or(text, |(user_text, _)| user_text);
         let normalized = query.to_ascii_lowercase();
+        // A continuation has no new subject for either memory source.
+        if matches!(
+            normalized.trim().trim_end_matches(['。', '.', '！', '!']),
+            "继续" | "请继续" | "重试" | "continue" | "please continue" | "retry"
+        ) {
+            return content.to_owned();
+        }
         if [
             "只使用下面的材料",
             "只使用以下材料",
@@ -397,17 +408,50 @@ impl DreamEngineAgentManager {
             "仅使用本条消息",
             "不需要记忆",
             "不要使用记忆",
+            "不要参考记忆",
+            "不要结合记忆",
+            "不要结合之前的记忆",
+            "不要参考之前的记忆",
             "不要调用记忆",
             "不要调取记忆",
             "不要召回记忆",
             "不使用记忆",
             "无需记忆",
             "do not use memory",
+            "do not use saved memory",
+            "don't use memory",
+            "don't use saved memory",
             "use only the materials below",
             "use only the information in this message",
         ]
         .iter()
         .any(|scope| normalized.contains(scope))
+        {
+            return content.to_owned();
+        }
+        // Treat the supplied files as the source of truth. A topic match alone
+        // (e.g. two candidates' interviews) does not authorize mixing in prior facts.
+        if has_attachments
+            && ![
+                "结合记忆",
+                "结合之前的记忆",
+                "参考之前的记忆",
+                "参考记忆",
+                "使用记忆",
+                "调用记忆",
+                "调取记忆",
+                "召回记忆",
+                "记忆中",
+                "记忆里",
+                "之前记住",
+                "use memory",
+                "use my memory",
+                "use saved memory",
+                "from memory",
+                "what you remember",
+            ]
+            .iter()
+            .any(|hint| normalized.contains(hint))
         {
             return content.to_owned();
         }
@@ -924,7 +968,7 @@ impl IAgentTask for DreamEngineAgentManager {
         // Company memory is prepended to what the engine sees, not to what was
         // persisted as the member's message — same contract as the ACP hook, so
         // the transcript still shows what they actually typed.
-        let content = self.with_recalled_memory(&data.content).await;
+        let content = self.with_recalled_memory(&data.content, !data.files.is_empty()).await;
         let content_blocks = build_content_blocks(&content, &data.files);
         debug!(
             block_count = content_blocks.len(),
@@ -1199,7 +1243,7 @@ impl DreamEngineAgentManager {
     /// comes back as the "no active turn to steer" rejection, which the
     /// conversation layer answers by opening a new turn for it.
     pub async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
-        let content = self.with_recalled_memory(&data.content).await;
+        let content = self.with_recalled_memory(&data.content, !data.files.is_empty()).await;
         let content_blocks = build_content_blocks(&content, &data.files);
         if self.pending_input.push(content_blocks) {
             self.runtime.bump_activity();

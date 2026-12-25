@@ -816,12 +816,53 @@ async fn company_memory_is_prepended_to_an_engine_turn() {
     .await
     .unwrap();
 
-    let sent = agent.with_recalled_memory("who leads project zephyr?").await;
+    let sent = agent.with_recalled_memory("who leads project zephyr?", false).await;
 
     assert!(sent.starts_with("[Relevant Memory]"), "{sent}");
     assert!(sent.contains("Zhou Mingyuan"));
     // The member's own words must survive intact and come last.
     assert!(sent.ends_with("who leads project zephyr?"), "{sent}");
+}
+
+#[tokio::test]
+async fn attachments_skip_saved_and_company_memory_unless_requested() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("interview.md"),
+        "---\nname: 招聘面试题\ndescription: 阅读这份简历，给出15个面试题\ntype: user\n---\n\n旧岗位信息",
+    )
+    .unwrap();
+    let mut agent = DreamEngineAgentManager::new(
+        "conv-attachment".into(),
+        "/project".into(),
+        make_test_config(),
+        None,
+        None,
+        memory(&["上次面试记录"]),
+    )
+    .await
+    .unwrap();
+    agent.memory_dir = Some(tmp.path().to_path_buf());
+    let mut rx = agent.subscribe();
+    let query = "阅读这份，也给出15个面试题";
+    for text in [
+        query.to_owned(),
+        format!("不要使用记忆，{query}"),
+        format!("不要参考之前的记忆，{query}"),
+        format!("Don't use saved memory. {query}"),
+    ] {
+        assert_eq!(agent.with_recalled_memory(&text, true).await, text);
+        assert!(rx.try_recv().is_err());
+    }
+    let pdf = format!("{query}\n\n[[DREAM_FILES]]\n/tmp/结合记忆.pdf");
+    assert_eq!(agent.with_recalled_memory(&pdf, false).await, pdf);
+    assert_eq!(agent.with_recalled_memory("继续", false).await, "继续");
+    assert!(rx.try_recv().is_err());
+    let requested = format!("结合记忆，{query}");
+    let sent = agent.with_recalled_memory(&requested, true).await;
+    assert!(sent.contains("旧岗位信息"));
+    assert!(sent.contains("上次面试记录"));
+    assert!(sent.ends_with(&requested));
 }
 
 /// The recalled text is invisible to the member unless the turn says so.
@@ -840,7 +881,7 @@ Reports go out on Fridays."]),
     .unwrap();
     let mut rx = agent.subscribe();
 
-    agent.with_recalled_memory("who leads project zephyr?").await;
+    agent.with_recalled_memory("who leads project zephyr?", false).await;
 
     let AgentStreamEvent::Tips(tip) = rx.try_recv().expect("a tip should have been sent") else {
         panic!("expected a tip");
@@ -885,7 +926,7 @@ type: user
     let mut rx = agent.subscribe();
 
     let source_only = "只使用下面的材料：北辰七号是本题虚构的代号。";
-    assert_eq!(agent.with_recalled_memory(source_only).await, source_only);
+    assert_eq!(agent.with_recalled_memory(source_only, false).await, source_only);
     assert!(rx.try_recv().is_err(), "source-only requests must not report recalls");
 
     for scope in [
@@ -898,15 +939,15 @@ type: user
         "无需记忆",
     ] {
         let delivery_test = format!("这是 DEV 交付目录自动关联回归。北辰七号。请创建报告，{scope}和联网。");
-        assert_eq!(agent.with_recalled_memory(&delivery_test).await, delivery_test);
+        assert_eq!(agent.with_recalled_memory(&delivery_test, false).await, delivery_test);
         assert!(rx.try_recv().is_err(), "explicit opt-out must not report recalls");
     }
 
     let note_only = "你好\n\n[SYSTEM NOTE: Stay in this conversation. 北辰七号]";
-    assert_eq!(agent.with_recalled_memory(note_only).await, note_only);
+    assert_eq!(agent.with_recalled_memory(note_only, false).await, note_only);
     assert!(rx.try_recv().is_err(), "collaboration notes must not seed recall");
 
-    let sent = agent.with_recalled_memory("北辰七号是谁？").await;
+    let sent = agent.with_recalled_memory("北辰七号是谁？", false).await;
 
     assert!(sent.starts_with("[Saved Memory]"), "{sent}");
     assert!(sent.contains("周老师"));
@@ -917,7 +958,10 @@ type: user
     assert_eq!(tip.code.as_deref(), Some("ENGINE_MEMORY_RECALLED"));
 
     // The same file is not repeated while it is unchanged: its text is already in the conversation.
-    assert_eq!(agent.with_recalled_memory("北辰七号是谁？").await, "北辰七号是谁？");
+    assert_eq!(
+        agent.with_recalled_memory("北辰七号是谁？", false).await,
+        "北辰七号是谁？"
+    );
 }
 
 #[tokio::test]
@@ -947,7 +991,10 @@ type: user
     .unwrap();
     agent.memory_dir = Some(tmp.path().to_path_buf());
 
-    assert_eq!(agent.with_recalled_memory("今天天气怎么样").await, "今天天气怎么样");
+    assert_eq!(
+        agent.with_recalled_memory("今天天气怎么样", false).await,
+        "今天天气怎么样"
+    );
 }
 
 #[tokio::test]
@@ -964,7 +1011,7 @@ async fn a_turn_with_nothing_recalled_says_nothing() {
     .unwrap();
     let mut rx = agent.subscribe();
 
-    agent.with_recalled_memory("hello").await;
+    agent.with_recalled_memory("hello", false).await;
 
     assert!(rx.try_recv().is_err());
 }
@@ -982,7 +1029,7 @@ async fn nothing_recalled_leaves_the_turn_untouched() {
     .await
     .unwrap();
 
-    assert_eq!(agent.with_recalled_memory("hello").await, "hello");
+    assert_eq!(agent.with_recalled_memory("hello", false).await, "hello");
 }
 
 /// A standalone install has no company memory and must not pay for one.
@@ -999,7 +1046,7 @@ async fn a_personal_install_sends_exactly_what_was_typed() {
     .await
     .unwrap();
 
-    assert_eq!(agent.with_recalled_memory("hello").await, "hello");
+    assert_eq!(agent.with_recalled_memory("hello", false).await, "hello");
 }
 
 /// Share of the window at which the engine compacts, mirrored from
