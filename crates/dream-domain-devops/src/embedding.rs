@@ -386,27 +386,41 @@ pub async fn embed(config: &EmbeddingConfig, inputs: &[String]) -> Result<Vec<Ve
         // `CreateSymbolicLinkW` into a silent no-op (see module docs), so a
         // fresh install would otherwise never initialize the model.
         let snapshot = ensure_local_model_cache().await?;
-        // One engine, one lock. Indexing a large document used to hold it for the whole document (tens of
-        // seconds), so every search in the meantime waited out its budget and fell back to keywords. A few chunks
-        // per hold lets a search's single query slip in between.
-        let mut vectors = Vec::with_capacity(inputs.len());
-        for slice in inputs.chunks(LOCAL_LOCK_BATCH) {
-            let texts = slice.to_vec();
-            let snapshot = snapshot.clone();
-            let batch = tokio::task::spawn_blocking(move || {
-                with_local_engine(&snapshot, |engine| {
-                    engine
-                        .embed(texts, Some(LOCAL_LOCK_BATCH))
-                        .map_err(|e| DevopsError::Internal(format!("local embedding inference failed: {e}")))
-                })
-            })
-            .await
-            .map_err(|e| DevopsError::Internal(format!("local embedding worker failed: {e}")))??;
-            vectors.extend(batch);
-        }
-        return Ok(vectors);
+        return embed_local(&snapshot, inputs).await;
     }
     embed_remote(config, inputs).await
+}
+
+/// Only use the installed model. Personal memory recall must never follow
+/// knowledge-base endpoint settings or initiate a model download.
+pub async fn cached_local_similarity(query: &str, notes: &[String]) -> Option<Vec<f32>> {
+    let snapshot = seeded_snapshot(&local_model_repo_dir(&hf_cache_dir()))?;
+    let inputs: Vec<_> = std::iter::once(query.to_owned()).chain(notes.iter().cloned()).collect();
+    let vectors = embed_local(&snapshot, &inputs).await.ok()?;
+    let (query, notes) = vectors.split_first()?;
+    Some(notes.iter().map(|note| cosine_similarity(query, note)).collect())
+}
+
+async fn embed_local(snapshot: &Path, inputs: &[String]) -> Result<Vec<Vec<f32>>, DevopsError> {
+    // One engine, one lock. Indexing a large document used to hold it for the whole document (tens of
+    // seconds), so every search in the meantime waited out its budget and fell back to keywords. A few chunks
+    // per hold lets a search's single query slip in between.
+    let mut vectors = Vec::with_capacity(inputs.len());
+    for slice in inputs.chunks(LOCAL_LOCK_BATCH) {
+        let texts = slice.to_vec();
+        let snapshot = snapshot.to_owned();
+        let batch = tokio::task::spawn_blocking(move || {
+            with_local_engine(&snapshot, |engine| {
+                engine
+                    .embed(texts, Some(LOCAL_LOCK_BATCH))
+                    .map_err(|e| DevopsError::Internal(format!("local embedding inference failed: {e}")))
+            })
+        })
+        .await
+        .map_err(|e| DevopsError::Internal(format!("local embedding worker failed: {e}")))??;
+        vectors.extend(batch);
+    }
+    Ok(vectors)
 }
 
 /// Chunks embedded per hold of the local engine's lock (see `embed`).

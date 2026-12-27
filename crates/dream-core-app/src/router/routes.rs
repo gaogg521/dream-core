@@ -1644,6 +1644,10 @@ pub(crate) struct OneMemoryContextProvider {
 #[cfg(feature = "enterprise")]
 #[async_trait::async_trait]
 impl dream_core_ai_agent::TurnMemoryRecall for OneMemoryContextProvider {
+    async fn saved_memory_similarity(&self, query: &str, notes: &[String]) -> Option<Vec<f32>> {
+        dream_domain_devops::embedding::cached_local_similarity(query, notes).await
+    }
+
     async fn recall(&self, user_id: &str, query: &str) -> Vec<String> {
         dream_core_conversation::MemoryContextProvider::recall(self, user_id, query).await
     }
@@ -1703,6 +1707,10 @@ pub struct LocalTeamMemoryRecall {
 #[cfg(not(feature = "enterprise"))]
 #[async_trait::async_trait]
 impl dream_core_ai_agent::TurnMemoryRecall for LocalTeamMemoryRecall {
+    async fn saved_memory_similarity(&self, query: &str, notes: &[String]) -> Option<Vec<f32>> {
+        dream_domain_devops::embedding::cached_local_similarity(query, notes).await
+    }
+
     async fn recall(&self, _user_id: &str, query: &str) -> Vec<String> {
         self.memory.recall(query)
     }

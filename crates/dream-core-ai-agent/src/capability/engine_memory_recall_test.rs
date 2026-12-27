@@ -1,5 +1,9 @@
 use super::*;
 
+fn recall_engine_memory(dir: &Path, query: &str, sent: &HashMap<String, SystemTime>) -> Vec<RecalledMemory> {
+    strong_matches(saved_memory_candidates(dir, query, sent))
+}
+
 fn write(dir: &Path, filename: &str, name: &str, description: &str, body: &str) {
     std::fs::write(
         dir.join(filename),
@@ -344,5 +348,77 @@ fn cache_and_recall_stay_isolated_between_directories() {
     assert_eq!(
         recall_engine_memory(second.path(), "spectroscopiccalibration", &HashMap::new()).len(),
         1
+    );
+}
+
+#[test]
+fn scattered_operational_phrases_are_not_a_fallback_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "interview.md",
+        "招聘面试",
+        "候选人评价",
+        "面试题已配置。可以直接用，在对话里检查。",
+    );
+    let query =
+        "两只上古妖兽大战。请在这个对话里生成横版电影画面，直接用生成的图片作首帧生成五秒视频，使用已配置的模型。";
+    let candidates = saved_memory_candidates(tmp.path(), query, &HashMap::new());
+    assert_eq!(candidates.len(), 1);
+    assert!(strong_matches(candidates).is_empty());
+}
+
+struct Scorer;
+
+#[async_trait::async_trait]
+impl super::super::memory_recall::TurnMemoryRecall for Scorer {
+    async fn recall(&self, _: &str, _: &str) -> Vec<String> {
+        unreachable!("company memory must not be used to score personal notes");
+    }
+
+    async fn saved_memory_similarity(&self, query: &str, notes: &[String]) -> Option<Vec<f32>> {
+        if query == "invalid batch" {
+            return Some(vec![1.0]);
+        }
+        Some(
+            notes
+                .iter()
+                .map(|note| {
+                    if note.contains("提问顺序") {
+                        0.83
+                    } else if note.contains("招聘方案") {
+                        0.63
+                    } else if note.contains("坏向量") {
+                        f32::NAN
+                    } else {
+                        0.19
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn semantic_selection_vetoes_overlap_and_ranks_paraphrases_before_limiting_hits() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..4 {
+        write(tmp.path(), &format!("noise{i}.md"), "候选人考核", "无关事项", "无关");
+    }
+    write(tmp.path(), "order.md", "历史偏好", "面试提问顺序", "先讨论项目");
+    write(tmp.path(), "plan.md", "招聘方案", "面试流程", "流程");
+    write(tmp.path(), "bad.md", "坏向量", "其他", "异常");
+    let query = "候选人考核问题的先后次序如何安排";
+    let candidates = || saved_memory_candidates(tmp.path(), query, &HashMap::new());
+    assert_eq!(strong_matches(candidates()).len(), MAX_FILES);
+    let selected = select_saved_memory(query, candidates(), Some(&Scorer)).await;
+    assert_eq!(
+        selected.iter().map(|hit| hit.filename.as_str()).collect::<Vec<_>>(),
+        ["order.md", "plan.md"]
+    );
+    assert!(
+        select_saved_memory("invalid batch", candidates(), Some(&Scorer))
+            .await
+            .is_empty()
     );
 }

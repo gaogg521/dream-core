@@ -29,7 +29,8 @@ use dream_engine_protocol::{
 };
 
 use crate::capability::engine_memory_recall::{
-    RecalledMemory, engine_memory_lookup_timeout, format_engine_memory_prefix, recall_engine_memory,
+    RecalledMemory, engine_memory_lookup_timeout, format_engine_memory_prefix, saved_memory_candidates,
+    select_saved_memory,
 };
 use crate::capability::memory_recall::{Recalled, TurnMemoryRecall, company_memory_tip, format_prefix, recall_hits};
 use dream_engine_types::message::{StopReason, TokenUsage};
@@ -497,8 +498,11 @@ impl DreamEngineAgentManager {
             .unwrap_or_default();
         let query: String = content.chars().take(SAVED_MEMORY_QUERY_CHARS).collect();
         let timeout = engine_memory_lookup_timeout(&dir);
-        let lookup = tokio::task::spawn_blocking(move || recall_engine_memory(&dir, &query, &sent));
-        let found = match tokio::time::timeout(timeout, lookup).await {
+        let lookup = tokio::task::spawn_blocking(move || {
+            let candidates = saved_memory_candidates(&dir, &query, &sent);
+            (query, candidates)
+        });
+        let (query, candidates) = match tokio::time::timeout(timeout, lookup).await {
             Ok(Ok(found)) => found,
             Ok(Err(error)) => {
                 warn!(
@@ -516,6 +520,8 @@ impl DreamEngineAgentManager {
                 return String::new();
             }
         };
+        let recall = self.memory.as_ref().map(|memory| memory.recall.as_ref());
+        let found = select_saved_memory(&query, candidates, recall).await;
         if found.is_empty() {
             return String::new();
         }

@@ -7,8 +7,8 @@
 //! request is matched against each memory's name, description, index line and bounded body.
 //! Unchanged text is cached; only matching files are put in front of the prompt.
 //!
-//! Uses the shared word and character-pair tokenizer, with a stricter relevance gate
-//! for injecting saved memories into an individual turn.
+//! Word and character-pair overlap orders the shortlist. Local semantic similarity
+//! determines which notes, if any, reach the conversation.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,6 +57,8 @@ struct RecallQuery {
     phrases: Vec<String>,
     identifiers: HashSet<String>,
     single_word: bool,
+    short: bool,
+    anchors: Vec<String>,
 }
 
 impl RecallQuery {
@@ -64,8 +66,15 @@ impl RecallQuery {
         let mut terms = QueryTerms::from_query(query);
         terms.words.retain(|word| !WEAK_WORDS.contains(&word.as_str()));
         terms.pairs.retain(|pair| !WEAK_PAIRS.contains(&pair.as_str()));
+        let chars = query.chars().collect::<Vec<_>>();
+        let short = chars.len() <= 40;
+        let anchors = chars
+            .windows(if short { 4 } else { 6 })
+            .filter(|span| span.windows(2).all(|pair| terms.pairs.contains(&pair.iter().collect())))
+            .map(|span| span.iter().collect())
+            .collect();
         let mut phrases = Vec::new();
-        for chars in query.chars().collect::<Vec<_>>().windows(3) {
+        for chars in chars.windows(3) {
             if chars
                 .windows(2)
                 .all(|pair| terms.pairs.contains(&pair.iter().collect()))
@@ -91,6 +100,8 @@ impl RecallQuery {
             phrases,
             identifiers,
             single_word,
+            short,
+            anchors,
         }
     }
 
@@ -104,6 +115,42 @@ impl RecallQuery {
         let identifiers = self.identifiers.iter().filter(|word| contains_word(text, word)).count();
         let phrases = self.phrases.iter().filter(|p| text.contains(p.as_str())).count();
         words * 2 + pairs + identifiers * 3 + phrases
+    }
+
+    fn strong_match(&self, header: &str, text: &str) -> bool {
+        if self.identifiers.iter().any(|word| contains_word(header, word)) {
+            return true;
+        }
+        let target = if self.short { text } else { header };
+        if !self.matches(target) {
+            return false;
+        }
+        if self.single_word
+            || self
+                .terms
+                .words
+                .iter()
+                .filter(|w| contains_word(header, w))
+                .take(2)
+                .count()
+                == 2
+        {
+            return true;
+        }
+        // Scattered pairs in the body do not establish a subject. Require
+        // either a contiguous phrase or corroboration from the heading.
+        self.anchors.iter().any(|span| target.contains(span))
+            || (self.short
+                && self.score(header) > 0
+                && (self.terms.words.iter().any(|word| contains_word(header, word))
+                    || self.phrases.iter().any(|phrase| {
+                        target.contains(phrase)
+                            && self
+                                .terms
+                                .pairs
+                                .iter()
+                                .any(|p| !phrase.contains(p) && target.contains(p))
+                    })))
     }
 
     fn matches(&self, text: &str) -> bool {
@@ -144,20 +191,24 @@ fn contains_word(text: &str, word: &str) -> bool {
     })
 }
 
-/// Memory files in `dir` whose name, description, index line or text match `query`, best first.
-///
-/// `already_sent` maps a file to the modification time it had when it was last brought into this
-/// conversation. A file that has not changed since is left out: its text is still in the
-/// conversation, and repeating it each turn would cost tokens for nothing.
-///
-/// A file qualifies when the request's terms are found anywhere in it, header or text. It ranks
-/// by how much of the request its *header* matches first — a memory whose name or description
-/// says the thing outranks one that merely mentions it — and by the whole file second.
-pub fn recall_engine_memory(
+// Include near misses and recent notes so paraphrases can outrank lexical hits.
+// Bound the batch independently of the number of files in a workspace.
+const MAX_CANDIDATES: usize = 12;
+const MIN_SIMILARITY: f32 = 0.55;
+
+pub(crate) struct MemoryCandidate {
+    memory: RecalledMemory,
+    summary: String,
+    strong_match: bool,
+}
+
+/// Scan all entries before limiting the shortlist. Unchanged notes already
+/// present in this conversation are excluded before scoring.
+pub(crate) fn saved_memory_candidates(
     dir: &Path,
     query: &str,
     already_sent: &HashMap<String, SystemTime>,
-) -> Vec<RecalledMemory> {
+) -> Vec<MemoryCandidate> {
     let terms = RecallQuery::new(query);
     if terms.is_empty() {
         return Vec::new();
@@ -230,17 +281,17 @@ pub fn recall_engine_memory(
         )
         .to_lowercase();
         let text = format!("{header_text} {}", entry.body);
-        if terms.matches(&text) {
-            let total = terms.score(&text);
-            scored.push(Candidate {
-                header_score: terms.score(&header_text),
-                total,
-                modified,
-                filename,
-                name: entry.name,
-                file_path,
-            });
-        }
+        let header_score = terms.score(&header_text);
+        let total = terms.score(&text);
+        scored.push(Candidate {
+            strong_match: total > 0 && terms.strong_match(&header_text, &text),
+            header_score,
+            total,
+            modified,
+            filename,
+            name: entry.name,
+            file_path,
+        });
     }
     cache.entries.retain(|path, _| seen.contains(path));
     cache.bytes = cache.entries.values().map(CachedMemory::bytes).sum();
@@ -256,21 +307,77 @@ pub fn recall_engine_memory(
             if body.is_empty() {
                 return None;
             }
-            Some(RecalledMemory {
-                name: candidate
-                    .name
-                    .unwrap_or_else(|| candidate.filename.trim_end_matches(".md").to_owned()),
-                filename: candidate.filename,
-                body,
-                modified: candidate.modified,
+            let name = candidate
+                .name
+                .unwrap_or_else(|| candidate.filename.trim_end_matches(".md").to_owned());
+            let description = entry.frontmatter.description.unwrap_or_default();
+            let summary = if description.trim().is_empty() || (candidate.header_score == 0 && candidate.strong_match) {
+                format!("{name} {}", body.chars().take(160).collect::<String>())
+            } else {
+                format!("{name} {description}")
+            };
+            Some(MemoryCandidate {
+                summary: summary.chars().take(240).collect(),
+                strong_match: candidate.strong_match,
+                memory: RecalledMemory {
+                    name,
+                    filename: candidate.filename,
+                    body,
+                    modified: candidate.modified,
+                },
             })
         })
+        .take(MAX_CANDIDATES)
+        .collect()
+}
+
+/// A low semantic score is a veto, even on an exact keyword match. Only
+/// fall back to strong lexical evidence when no local scorer is available.
+pub(crate) async fn select_saved_memory(
+    query: &str,
+    mut candidates: Vec<MemoryCandidate>,
+    recall: Option<&dyn super::memory_recall::TurnMemoryRecall>,
+) -> Vec<RecalledMemory> {
+    if let Some(recall) = recall.filter(|_| !candidates.is_empty()) {
+        let summaries: Vec<_> = candidates.iter_mut().map(|c| std::mem::take(&mut c.summary)).collect();
+        let scoring = recall.saved_memory_similarity(query, &summaries);
+        match tokio::time::timeout(Duration::from_secs(2), scoring).await {
+            Ok(Some(scores)) if scores.len() == candidates.len() => {
+                let mut ranked: Vec<_> = scores
+                    .into_iter()
+                    .zip(candidates)
+                    .filter(|(score, _)| score.is_finite() && *score >= MIN_SIMILARITY)
+                    .collect();
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+                tracing::debug!(
+                    candidates = summaries.len(),
+                    selected = ranked.len().min(MAX_FILES),
+                    "saved memory semantic selection"
+                );
+                return ranked.into_iter().take(MAX_FILES).map(|(_, c)| c.memory).collect();
+            }
+            Ok(None) => {}
+            _ => {
+                tracing::debug!("saved memory scoring timed out or returned an invalid batch");
+                return Vec::new();
+            }
+        }
+    }
+    strong_matches(candidates)
+}
+
+fn strong_matches(candidates: Vec<MemoryCandidate>) -> Vec<RecalledMemory> {
+    candidates
+        .into_iter()
+        .filter(|c| c.strong_match)
         .take(MAX_FILES)
+        .map(|c| c.memory)
         .collect()
 }
 
 /// A memory file that matched, with what is needed to rank and present it.
 struct Candidate {
+    strong_match: bool,
     header_score: usize,
     total: usize,
     modified: SystemTime,

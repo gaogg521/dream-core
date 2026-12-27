@@ -22,6 +22,12 @@
 #[async_trait::async_trait]
 pub trait TurnMemoryRecall: Send + Sync {
     async fn recall(&self, user_id: &str, query: &str) -> Vec<String>;
+
+    /// Score personal saved notes in input order. Only an on-device model may
+    /// see these texts. None means that no local model is available.
+    async fn saved_memory_similarity(&self, _query: &str, _notes: &[String]) -> Option<Vec<f32>> {
+        None
+    }
 }
 
 /// How long a turn will wait for recall before going without it.
