@@ -45,7 +45,33 @@ fn channel_id_from_build_options(options: &BuildTaskOptions) -> Option<String> {
     (!id.is_empty()).then(|| id.to_owned())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AutoFallback {
+    #[serde(alias = "provider_id")]
+    provider_id: String,
+    model: String,
+}
+
+pub(crate) fn can_switch_model(code: Option<AgentErrorCode>) -> bool {
+    use AgentErrorCode::*;
+    matches!(
+        code,
+        Some(
+            UserLlmProviderRateLimited
+                | UserLlmProviderTimeout
+                | UserLlmProviderNetworkError
+                | UserLlmProviderGatewayError
+                | UserLlmProviderEndpointNotFound
+                | UserLlmProviderModelNotFound
+                | UserLlmProviderUnsupportedModel
+                | UserLlmProviderEmptyResponse
+        )
+    )
+}
+
 pub(crate) struct TurnStartInput {
+    pub fallback: Option<AutoFallback>,
     pub user_id: String,
     pub conversation: ConversationRow,
     /// User message content, already resolved to the inlined `[[DREAM_FILES]]`
@@ -98,6 +124,7 @@ struct TurnAttemptInput {
     allowed_skill_names: Vec<String>,
     required_runtime_mode: Option<String>,
     continuation_count: usize,
+    auto_fallback: bool,
     defer_clean_terminal_errors: bool,
     /// Shared by every attempt of this turn — see the field's use in run_attempt.
     superseding_tips: SupersedingTipTotals,
@@ -315,7 +342,8 @@ impl ConversationTurnOrchestrator {
             let attempt_started = std::time::Instant::now();
             let lifecycle = runtime_state.lifecycle_for(&input.conv_id);
             let defer_clean_terminal_errors = input.defer_clean_terminal_errors
-                && agent.agent_type() == AgentType::Acp
+                && (agent.agent_type() == AgentType::Acp
+                    || (input.auto_fallback && agent.agent_type() == AgentType::DreamEngine))
                 && lifecycle == RuntimeLifecycleState::Active
                 && aggregate_summary.safe_to_auto_replay();
             let relay = StreamRelay::new(
@@ -332,6 +360,7 @@ impl ConversationTurnOrchestrator {
             .with_persistence(persistence.clone())
             .with_turn_completion(false)
             .with_defer_clean_terminal_errors(defer_clean_terminal_errors)
+            .with_auto_fallback(input.auto_fallback && agent.agent_type() == AgentType::DreamEngine)
             // A replay spawns a fresh CLI whose own retry counter starts at one,
             // but from the user's side it is still the same stalled prompt and
             // the same card counting up — so these totals span the attempts.
@@ -575,6 +604,17 @@ impl ConversationTurnOrchestrator {
             files: input.files,
             inject_skills: input.inject_skills,
         };
+        // The backup is scoped to this turn only. Never override a subsequent
+        // manual selection or change enterprise billing channels.
+        let mut fallback = input.fallback.take().filter(|backup| {
+            let primary = &input.build_options.context.model;
+            !primary.provider_id.starts_with("prov_chan_")
+                && !backup.provider_id.starts_with("prov_chan_")
+                && !backup.provider_id.trim().is_empty()
+                && !backup.model.trim().is_empty()
+                && (backup.provider_id != primary.provider_id
+                    || backup.model != primary.use_model.as_deref().unwrap_or(&primary.model))
+        });
         let mut replayed = false;
         let superseding_tips = SupersedingTipTotals::default();
         let mut replay_started_at = None;
@@ -598,6 +638,7 @@ impl ConversationTurnOrchestrator {
                     allowed_skill_names: allowed_skill_names.clone(),
                     required_runtime_mode: input.required_runtime_mode.clone(),
                     continuation_count: 0,
+                    auto_fallback: fallback.is_some() && !replayed,
                     defer_clean_terminal_errors: !replayed,
                     superseding_tips: superseding_tips.clone(),
                 })
@@ -659,6 +700,38 @@ impl ConversationTurnOrchestrator {
 
             let mut recovery_outcome = attempt_result.outcome.clone();
             recovery_outcome.attempt = attempt_result.summary.clone();
+            if attempt_result.agent_type == AgentType::DreamEngine
+                && !replayed
+                && lifecycle == RuntimeLifecycleState::Active
+                && recovery_outcome.attempt.safe_to_auto_replay()
+                && recovery_outcome.attempt.terminal_error_deferred
+                && can_switch_model(recovery_outcome.terminal.code())
+                && let Some(backup) = fallback.take()
+            {
+                let model = &mut input.build_options.context.model;
+                info!(conversation_id=%conv_id,turn_id=%turn_id,backup=%backup.model,"Auto switching to fallback before visible output");
+                let tip=dream_core_db::models::MessageRow {
+                    id: ConversationService::mint_msg_id(),
+                    conversation_id: conv_id.clone(),
+                    msg_id: None,
+                    r#type: "tips".into(),
+                    content: serde_json::json!({"type":"info","content":format!("Auto · {} → {}",model.use_model.as_deref().unwrap_or(&model.model),backup.model)}).to_string(),
+                    position: Some("left".into()),
+                    status: Some("finish".into()),
+                    hidden: false,
+                    created_at: now_ms(),
+                    backend_turn_id: Some(turn_id.clone()),
+                };
+                if let Err(error) = self.service.insert_raw_message(&input.user_id, &tip).await {
+                    warn!(%error,"Could not report Auto fallback");
+                }
+                model.provider_id = backup.provider_id;
+                model.model = backup.model.clone();
+                model.use_model = Some(backup.model);
+                replay_started_at = Some(now_ms());
+                replayed = true;
+                continue;
+            }
             let decision = TurnRecoveryPolicy::decide(
                 attempt_result.agent_type,
                 attempt_result.backend.as_deref(),

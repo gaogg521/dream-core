@@ -186,6 +186,7 @@ pub struct StreamRelay {
     persistence: Option<RuntimePersistenceCoordinator>,
     adapter: StreamPersistenceAdapter,
     complete_turn: bool,
+    auto_fallback: bool,
     defer_clean_terminal_errors: bool,
     superseding_tips: SupersedingTipTotals,
 }
@@ -219,6 +220,7 @@ impl StreamRelay {
             persistence: None,
             adapter,
             complete_turn: true,
+            auto_fallback: false,
             defer_clean_terminal_errors: false,
             superseding_tips: SupersedingTipTotals::default(),
         }
@@ -255,6 +257,11 @@ impl StreamRelay {
     /// watching restarts mid-stall.
     pub fn with_superseding_tip_totals(mut self, totals: SupersedingTipTotals) -> Self {
         self.superseding_tips = totals;
+        self
+    }
+
+    pub fn with_auto_fallback(mut self, enabled: bool) -> Self {
+        self.auto_fallback = enabled;
         self
     }
 
@@ -536,14 +543,8 @@ impl StreamRelay {
                             );
 
                             let defer_clean_error = self.defer_clean_terminal_errors
-                                && matches!(
-                                    terminal,
-                                    RelayTerminal::Error {
-                                        retryable: Some(true),
-                                        ..
-                                    }
-                                )
-                                && terminal.code() != Some(AgentErrorCode::UserLlmProviderModelNotFound)
+                                && (if self.auto_fallback {crate::turn_orchestrator::can_switch_model(terminal.code())}
+                                else {terminal.retryable()==Some(true) && terminal.code()!=Some(AgentErrorCode::UserLlmProviderModelNotFound)})
                                 && attempt.safe_to_auto_replay();
 
                             if defer_clean_error {
@@ -2097,6 +2098,44 @@ mod tests {
         assert!(captured.contains("msg_id=asst-1"), "{captured}");
         assert!(captured.contains("event_type=Error"), "{captured}");
         assert!(captured.contains("text_len=0"), "{captured}");
+    }
+
+    #[tokio::test]
+    async fn auto_fallback_defers_only_clean_model_failures() {
+        for (code, expected) in [
+            (AgentErrorCode::UserLlmProviderModelNotFound, true),
+            (AgentErrorCode::UserLlmProviderRateLimited, true),
+            (AgentErrorCode::UserLlmProviderGatewayError, true),
+            (AgentErrorCode::UserLlmProviderAuthFailed, false),
+            (AgentErrorCode::UserLlmProviderInvalidRequest, false),
+        ] {
+            let (tx, rx) = broadcast::channel(8);
+            let relay = StreamRelay::new(
+                "conv-1".into(),
+                "msg-1".into(),
+                "turn-1".into(),
+                "user-1".into(),
+                Arc::new(RecordingRepo::new()),
+                Arc::new(dream_core_realtime::BroadcastEventBus::new(64)),
+            )
+            .with_turn_completion(false)
+            .with_defer_clean_terminal_errors(true)
+            .with_auto_fallback(true);
+            tx.send(AgentStreamEvent::Error(ErrorEventData {
+                message: "model failure".into(),
+                code: Some(code),
+                ownership: None,
+                detail: None,
+                workspace_path: None,
+                retryable: Some(false),
+                feedback_recommended: None,
+                resolution: None,
+            }))
+            .unwrap();
+            drop(tx);
+            let outcome = relay.consume(rx).await;
+            assert_eq!(outcome.attempt.terminal_error_deferred, expected);
+        }
     }
 
     #[tokio::test]

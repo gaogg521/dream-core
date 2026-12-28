@@ -4214,6 +4214,18 @@ impl ConversationService {
         req: SendMessageRequest,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<SendMessageResponse, ConversationError> {
+        self.send_routed_message(user_id, conversation_id, req, task_manager, None)
+            .await
+    }
+
+    pub(crate) async fn send_routed_message(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        req: SendMessageRequest,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+        fallback: Option<crate::turn_orchestrator::AutoFallback>,
+    ) -> Result<SendMessageResponse, ConversationError> {
         if req.content.trim().is_empty() && req.files.is_empty() {
             return Err(ConversationError::BadRequest {
                 reason: "Message content must not be empty".into(),
@@ -4473,6 +4485,7 @@ impl ConversationService {
 
         let user_msg_id_ret = user_msg_id.clone();
         ConversationTurnOrchestrator::new(self.clone(), Arc::clone(task_manager)).spawn_user_turn(TurnStartInput {
+            fallback,
             user_id: user_id.to_owned(),
             conversation: row,
             content: resolved.content,
@@ -4631,6 +4644,7 @@ impl ConversationService {
         let conversation_id = request.conversation_id.clone();
         let result = ConversationTurnOrchestrator::new(self.clone(), self.task_manager.clone())
             .run_user_turn(TurnStartInput {
+                fallback: None,
                 user_id: request.user_id,
                 conversation: row,
                 content: request.content,

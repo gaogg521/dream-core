@@ -340,13 +340,21 @@ pub(crate) fn denial_to_api_error(denial: crate::state::PolicyDenial) -> ApiErro
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RoutedSend {
+    #[serde(flatten)]
+    message: SendMessageRequest,
+    #[serde(default, rename = "autoFallback", alias = "auto_fallback")]
+    fallback: Option<crate::turn_orchestrator::AutoFallback>,
+}
+
 async fn send_msg(
     State(state): State<ConversationRouterState>,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
-    body: Result<Json<SendMessageRequest>, JsonRejection>,
+    body: Result<Json<RoutedSend>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ApiResponse<SendMessageResponse>>), ApiError> {
-    let Json(req) = body.map_err(ApiError::from)?;
+    let Json(RoutedSend { message: req, fallback }) = body.map_err(ApiError::from)?;
     // T4 content inspection. Runs BEFORE the budget gate on purpose: a message
     // the budget would have refused was still typed and sent by a person, which
     // is exactly the event the company wants recorded — and gating it behind
@@ -367,7 +375,7 @@ async fn send_msg(
     // Ordering is unchanged: content inspection above still runs first.
     let response = state
         .service
-        .send_message(&user.id, &id, req, &state.task_manager)
+        .send_routed_message(&user.id, &id, req, &state.task_manager, fallback)
         .await
         .map_err(ApiError::from)?;
     // B5: a mid-turn delivery already handed the message to the RUNNING turn —
