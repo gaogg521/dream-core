@@ -48,9 +48,55 @@ fn channel_id_from_build_options(options: &BuildTaskOptions) -> Option<String> {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AutoFallback {
+    #[serde(flatten)]
+    first: AutoCandidate,
+    #[serde(default)]
+    remaining: Vec<AutoCandidate>,
+    #[serde(default)]
+    primary_provider_name: String,
+    #[serde(default)]
+    current_provider_only: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoCandidate {
+    #[serde(default)]
+    provider_name: String,
     #[serde(alias = "provider_id")]
     provider_id: String,
     model: String,
+}
+
+impl AutoFallback {
+    fn queue(self, provider: &str, model: &str) -> std::collections::VecDeque<AutoCandidate> {
+        let mut seen = std::collections::HashSet::from([(provider.to_owned(), model.to_owned())]);
+        std::iter::once(self.first)
+            .chain(self.remaining)
+            .filter(|c| {
+                !provider.starts_with("prov_chan_")
+                    && !c.provider_id.starts_with("prov_chan_")
+                    && (!self.current_provider_only || c.provider_id == provider)
+                    && !c.provider_id.trim().is_empty()
+                    && !c.model.trim().is_empty()
+                    && seen.insert((c.provider_id.clone(), c.model.clone()))
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn auto_queue_respects_scope_and_deduplicates_pairs() {
+    for restricted in [false, true] {
+        let plan: AutoFallback = serde_json::from_value(serde_json::json!({
+            "providerId":"b", "model":"one", "currentProviderOnly":restricted,
+            "remaining":[{"providerId":"a","model":"one"},{"providerId":"b","model":"one"},
+                {"providerId":"prov_chan_x","model":"one"},{"providerId":"a","model":"two"}]
+        })).unwrap();
+        let queue = plan.queue("a", "one");
+        assert_eq!(queue.len(), if restricted { 1 } else { 2 });
+        assert_eq!(queue.back().unwrap().model, "two");
+    }
 }
 
 pub(crate) fn can_switch_model(code: Option<AgentErrorCode>) -> bool {
@@ -612,17 +658,17 @@ impl ConversationTurnOrchestrator {
             files: input.files,
             inject_skills: input.inject_skills,
         };
-        // The backup is scoped to this turn only. Never override a subsequent
-        // manual selection or change enterprise billing channels.
-        let mut fallback = input.fallback.take().filter(|backup| {
-            let primary = &input.build_options.context.model;
-            !primary.provider_id.starts_with("prov_chan_")
-                && !backup.provider_id.starts_with("prov_chan_")
-                && !backup.provider_id.trim().is_empty()
-                && !backup.model.trim().is_empty()
-                && (backup.provider_id != primary.provider_id
-                    || backup.model != primary.use_model.as_deref().unwrap_or(&primary.model))
-        });
+        // Each personal provider/model pair can run at most once in this turn.
+        let primary = &input.build_options.context.model;
+        let mut provider_name = primary.provider_id.clone();
+        let mut backups = std::collections::VecDeque::new();
+        if let Some(plan) = input.fallback.take() {
+            if !plan.primary_provider_name.trim().is_empty() {
+                provider_name = plan.primary_provider_name.clone();
+            }
+            backups = plan.queue(&primary.provider_id, primary.use_model.as_deref().unwrap_or(&primary.model));
+        }
+        let mut attempt_number = 0;
         let mut replayed = false;
         let superseding_tips = SupersedingTipTotals::default();
         let mut replay_started_at = None;
@@ -633,7 +679,7 @@ impl ConversationTurnOrchestrator {
         info!(conversation_id = %conv_id, turn_id = %turn_id, "conversation turn orchestrator started");
 
         let final_failed = loop {
-            let attempt_number = if replayed { 2 } else { 1 };
+            attempt_number += 1;
             let attempt_result = match self
                 .run_attempt(TurnAttemptInput {
                     conv_id: conv_id.clone(),
@@ -646,8 +692,8 @@ impl ConversationTurnOrchestrator {
                     allowed_skill_names: allowed_skill_names.clone(),
                     required_runtime_mode: input.required_runtime_mode.clone(),
                     continuation_count: 0,
-                    auto_fallback: fallback.is_some() && !replayed,
-                    defer_clean_terminal_errors: !replayed,
+                    auto_fallback: !backups.is_empty(),
+                    defer_clean_terminal_errors: !replayed || !backups.is_empty(),
                     superseding_tips: superseding_tips.clone(),
                 })
                 .await
@@ -709,21 +755,28 @@ impl ConversationTurnOrchestrator {
             let mut recovery_outcome = attempt_result.outcome.clone();
             recovery_outcome.attempt = attempt_result.summary.clone();
             if attempt_result.agent_type == AgentType::DreamEngine
-                && !replayed
                 && lifecycle == RuntimeLifecycleState::Active
                 && recovery_outcome.attempt.safe_to_auto_replay()
                 && recovery_outcome.attempt.terminal_error_deferred
                 && can_switch_model(recovery_outcome.terminal.code())
-                && let Some(backup) = fallback.take()
+                && let Some(backup) = backups.pop_front()
             {
                 let model = &mut input.build_options.context.model;
                 info!(conversation_id=%conv_id,turn_id=%turn_id,backup=%backup.model,"Auto switching to fallback before visible output");
+                let next_name = if backup.provider_name.trim().is_empty() {
+                    backup.provider_id.clone()
+                } else {
+                    backup.provider_name
+                };
+                let message = format!("Auto · 已从 {}/{} 切换至 {}/{}", provider_name,
+                    model.use_model.as_deref().unwrap_or(&model.model), next_name, backup.model);
+                provider_name = next_name;
                 let tip=dream_core_db::models::MessageRow {
                     id: ConversationService::mint_msg_id(),
                     conversation_id: conv_id.clone(),
                     msg_id: None,
                     r#type: "tips".into(),
-                    content: serde_json::json!({"type":"info","content":format!("Auto · {} → {}",model.use_model.as_deref().unwrap_or(&model.model),backup.model)}).to_string(),
+                    content: serde_json::json!({"type":"info","content":message}).to_string(),
                     position: Some("left".into()),
                     status: Some("finish".into()),
                     hidden: false,
