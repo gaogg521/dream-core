@@ -21,6 +21,7 @@ pub mod manager;
 pub mod mcp_resolve;
 pub mod media;
 pub mod model_policy;
+pub use dream_engine_providers::retry::with_initial_model_fallback;
 pub(crate) mod persistence;
 pub mod protocol;
 pub mod registry;

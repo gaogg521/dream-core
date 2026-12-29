@@ -346,6 +346,8 @@ impl ConversationTurnOrchestrator {
                     || (input.auto_fallback && agent.agent_type() == AgentType::DreamEngine))
                 && lifecycle == RuntimeLifecycleState::Active
                 && aggregate_summary.safe_to_auto_replay();
+            let fast_fallback =
+                defer_clean_terminal_errors && agent.agent_type() == AgentType::DreamEngine && continuation_count == 0;
             let relay = StreamRelay::new(
                 input.conv_id.clone(),
                 msg_id,
@@ -442,7 +444,13 @@ impl ConversationTurnOrchestrator {
             let (send_error_tx, send_error_rx) = oneshot::channel();
 
             tokio::spawn(async move {
-                if let Err(e) = send_agent.send_message(current_send).await {
+                let send = send_agent.send_message(current_send);
+                let result = if fast_fallback {
+                    dream_core_ai_agent::with_initial_model_fallback(send).await
+                } else {
+                    send.await
+                };
+                if let Err(e) = result {
                     let failure_message = send_error_display_message(&e);
                     record_agent_session_failure(
                         &feedback_service,
