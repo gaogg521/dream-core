@@ -187,6 +187,27 @@ fn dream_engine_provider_status_to_send_error(status: u16, detail: String) -> Ag
             Some(AgentErrorResolutionTarget::ProviderSettings),
         );
     }
+    // Gateways use both 400 and 404 for missing models. A generic 404
+    // remains an endpoint problem. Never override auth or billing failures.
+    if matches!(status, 400 | 404 | 422)
+        && [
+            "model_not_found",
+            "model not found",
+            "model does not exist",
+            "unknown model",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return provider_send_error(
+            "The configured model was not found by the provider",
+            AgentErrorCode::UserLlmProviderModelNotFound,
+            detail,
+            false,
+            AgentErrorResolutionKind::ChangeModel,
+            Some(AgentErrorResolutionTarget::ProviderSettings),
+        );
+    }
     match status {
         400 => provider_send_error(
             "The model provider rejected the request",

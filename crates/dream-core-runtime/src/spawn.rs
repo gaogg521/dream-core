@@ -382,6 +382,23 @@ mod tests {
     #[cfg(unix)]
     use std::time::{Duration, Instant};
 
+    // Use the OS shell so these tests also exercise Windows installations
+    // without POSIX tools on PATH. Inspect only the variables under test.
+    fn probe(clean: bool, unix: &str, windows: &str) -> Builder {
+        let program = if cfg!(windows) { "powershell.exe" } else { "sh" };
+        let mut b = if clean {
+            Builder::clean_cli(program)
+        } else {
+            Builder::new(program)
+        };
+        if cfg!(windows) {
+            b.args(["-NoProfile", "-NonInteractive", "-Command", windows]);
+        } else {
+            b.args(["-c", unix]);
+        }
+        b
+    }
+
     #[tokio::test]
     async fn clean_cli_captures_stdout_and_strips_env_pollution() {
         if !crate::test_support::run_in_env_child(
@@ -395,9 +412,11 @@ mod tests {
 
         // Ask the child to print NODE_OPTIONS + CLAUDECODE; Builder must
         // have removed them.
-        let mut b = Builder::clean_cli("sh");
-        b.arg("-c")
-            .arg("echo \"NO:${NODE_OPTIONS:-unset} CC:${CLAUDECODE:-unset}\"");
+        let b = probe(
+            true,
+            "echo \"NO:${NODE_OPTIONS:-unset} CC:${CLAUDECODE:-unset}\"",
+            "if (!$env:NODE_OPTIONS) { 'NO:unset' }; if (!$env:CLAUDECODE) { 'CC:unset' }",
+        );
         let output = b.output().await.unwrap();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -408,8 +427,11 @@ mod tests {
 
     #[tokio::test]
     async fn clean_cli_sets_no_color_and_term_dumb() {
-        let mut b = Builder::clean_cli("sh");
-        b.arg("-c").arg("echo \"NC:${NO_COLOR:-unset} TERM:${TERM:-unset}\"");
+        let b = probe(
+            true,
+            "echo \"NC:${NO_COLOR:-unset} TERM:${TERM:-unset}\"",
+            r#""NC:$env:NO_COLOR TERM:$env:TERM""#,
+        );
         let output = b.output().await.unwrap();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -421,8 +443,8 @@ mod tests {
     async fn agent_allows_stdio_override() {
         // agent() defaults to inherit. Override to piped, then verify
         // we can capture output.
-        let mut b = Builder::new("sh");
-        b.arg("-c").arg("echo hello").stdout(Stdio::piped());
+        let mut b = probe(false, "echo hello", "Write-Output hello");
+        b.stdout(Stdio::piped());
         let output = b.output().await.unwrap();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -437,10 +459,12 @@ mod tests {
             return;
         }
 
-        let mut b = Builder::new("sh");
-        b.arg("-c")
-            .arg("echo \"NI:${NODE_INSPECT:-unset} ND:${NODE_DEBUG:-unset}\"")
-            .stdout(Stdio::piped());
+        let mut b = probe(
+            false,
+            "echo \"NI:${NODE_INSPECT:-unset} ND:${NODE_DEBUG:-unset}\"",
+            "if (!$env:NODE_INSPECT) { 'NI:unset' }; if (!$env:NODE_DEBUG) { 'ND:unset' }",
+        );
+        b.stdout(Stdio::piped());
         let output = b.output().await.unwrap();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -450,8 +474,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_returns_child_with_pid() {
-        let mut b = Builder::new("sh");
-        b.arg("-c").arg("sleep 0.05");
+        let b = probe(false, "sleep 0.05", "Start-Sleep -Milliseconds 50");
         let mut child = b.spawn().unwrap();
         assert!(child.id().is_some());
         let status = child.wait().await.unwrap();

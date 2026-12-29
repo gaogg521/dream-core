@@ -130,23 +130,34 @@ fn posix_shell() -> Option<std::path::PathBuf> {
         // namespace (`/mnt/c/...`), so the Windows path we hand it comes back
         // as "No such file or directory" — measured on a real run before this
         // ordering was in place.
-        dream_core_runtime::resolve_command_path("sh")
-            .or_else(|| dream_core_runtime::resolve_command_path("bash").filter(|path| !is_wsl_launcher(path)))
+        let shell = dream_core_runtime::resolve_command_path("sh")
+            .or_else(|| dream_core_runtime::resolve_command_path("bash").filter(|path| !is_wsl_launcher(path)));
+        #[cfg(windows)]
+        let shell = shell.or_else(|| {
+            // Git for Windows normally adds only Git/cmd to PATH. Its bin
+            // wrapper sets the MSYS environment for tools invoked by the hook.
+            let git = dream_core_runtime::resolve_command_path("git")?;
+            let dir = git.parent()?;
+            if !dir.file_name()?.eq_ignore_ascii_case("cmd") {
+                return None;
+            }
+            let sh = dir.parent()?.join("bin").join("sh.exe");
+            sh.is_file().then_some(sh)
+        });
+        shell
     }
 }
 
-/// Whether a resolved executable is a Microsoft Store execution alias.
-///
-/// Everything under `WindowsApps` is an alias stub; for `bash` that stub is
-/// the WSL launcher, which cannot accept Windows-side paths.
+/// Both the Store alias and the Windows system bash launcher expect WSL paths.
 #[cfg(not(unix))]
 fn is_wsl_launcher(path: &Path) -> bool {
-    path.components().any(|component| {
-        component
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("WindowsApps")
-    })
+    path.components()
+        .any(|component| component.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+        || path.parent().and_then(Path::file_name).is_some_and(|directory| {
+            ["System32", "SysWOW64", "Sysnative"]
+                .iter()
+                .any(|name| directory.eq_ignore_ascii_case(name))
+        })
 }
 
 /// Execute a lifecycle hook script in a child process.
@@ -388,6 +399,8 @@ mod tests {
         assert!(is_wsl_launcher(Path::new(
             r"C:\Users\someone\AppData\Local\Microsoft\WindowsApps\bash.exe"
         )));
+        assert!(is_wsl_launcher(Path::new(r"C:\Windows\system32\bash.exe")));
+        assert!(is_wsl_launcher(Path::new(r"C:\Windows\Sysnative\bash.exe")));
         assert!(!is_wsl_launcher(Path::new(r"C:\Program Files\Git\usr\bin\sh.exe")));
     }
 

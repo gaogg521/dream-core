@@ -338,3 +338,32 @@ fn gateway_without_model_retirement_remains_retryable() {
     assert_eq!(result.code(), Some(AgentErrorCode::UserLlmProviderGatewayError));
     assert_eq!(result.stream_error().retryable, Some(true));
 }
+
+#[test]
+fn missing_model_and_missing_endpoint_have_different_remedies() {
+    use AgentErrorCode::*;
+    for (status, message, code) in [
+        (
+            404,
+            r#"{"error":{"code":"model_not_found"}}"#,
+            UserLlmProviderModelNotFound,
+        ),
+        (400, "Model not found", UserLlmProviderModelNotFound),
+        (422, "unknown model", UserLlmProviderModelNotFound),
+        (404, "route not found", UserLlmProviderEndpointNotFound),
+        (
+            404,
+            "not found req_body=model_not_found",
+            UserLlmProviderEndpointNotFound,
+        ),
+        (401, "model not found", UserLlmProviderAuthFailed),
+        (403, "model not found", UserLlmProviderPermissionDenied),
+        (404, "model_not_found insufficient_quota", UserLlmProviderQuotaExhausted),
+    ] {
+        let error = DreamEngineAgentError::Provider(ProviderError::Api {
+            status,
+            message: message.to_owned(),
+        });
+        assert_eq!(engine_error_to_send_error(&error).code(), Some(code));
+    }
+}

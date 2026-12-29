@@ -396,10 +396,24 @@ mod tests {
         last
     }
 
+    fn long_command() -> CreateTerminalParams {
+        #[cfg(windows)]
+        return params(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"],
+        );
+        #[cfg(unix)]
+        return params("sleep", &["30"]);
+    }
+
     #[tokio::test]
     async fn create_runs_command_and_reports_output_and_exit() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let id = reg.create(params("echo", &["hello_term"])).await.unwrap();
+        #[cfg(windows)]
+        let command = params("cmd.exe", &["/D", "/C", "echo", "hello_term"]);
+        #[cfg(unix)]
+        let command = params("echo", &["hello_term"]);
+        let id = reg.create(command).await.unwrap();
         let exit = reg.wait_for_exit(&id).await.unwrap();
         assert_eq!(exit.exit_code, Some(0));
         assert!(!exit.signaled);
@@ -412,6 +426,12 @@ mod tests {
     #[tokio::test]
     async fn output_byte_limit_truncates_from_front() {
         let reg = TerminalRegistry::new("conv-t", None);
+        #[cfg(windows)]
+        let mut p = params(
+            "powershell.exe",
+            &["-NoProfile", "-Command", "[Console]::Write('AAAABBBB')"],
+        );
+        #[cfg(unix)]
         let mut p = params("sh", &["-c", "printf 'AAAA'; printf 'BBBB'"]);
         p.output_byte_limit = Some(4);
         let id = reg.create(p).await.unwrap();
@@ -424,7 +444,7 @@ mod tests {
     #[tokio::test]
     async fn kill_terminates_long_command_with_signal() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let id = reg.create(params("sleep", &["30"])).await.unwrap();
+        let id = reg.create(long_command()).await.unwrap();
         assert!(reg.kill(&id, "test").await);
         let exit = reg.wait_for_exit(&id).await.unwrap();
         assert!(exit.signaled || exit.exit_code.is_none() || exit.exit_code != Some(0));
@@ -437,8 +457,8 @@ mod tests {
     #[tokio::test]
     async fn release_is_idempotent_and_kill_all_clears() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let id1 = reg.create(params("sleep", &["30"])).await.unwrap();
-        let _id2 = reg.create(params("sleep", &["30"])).await.unwrap();
+        let id1 = reg.create(long_command()).await.unwrap();
+        let _id2 = reg.create(long_command()).await.unwrap();
         assert!(reg.release(&id1).await);
         assert!(!reg.release(&id1).await);
         reg.kill_all().await;
@@ -457,8 +477,10 @@ mod tests {
     #[tokio::test]
     async fn bare_compound_command_runs_through_shell() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let mut p = params("true && echo shell_interpreted", &[]);
-        p.args = vec![];
+        #[cfg(windows)]
+        let p = params("ver >nul && echo shell_interpreted", &[]);
+        #[cfg(unix)]
+        let p = params("true && echo shell_interpreted", &[]);
         let id = reg.create(p).await.unwrap();
         let exit = reg.wait_for_exit(&id).await.unwrap();
         assert_eq!(exit.exit_code, Some(0));
@@ -472,10 +494,11 @@ mod tests {
         // backgrounded child inherits the stdout pipe, so the read side never
         // sees EOF. Waiting on stream close alone would hang forever.
         let reg = TerminalRegistry::new("conv-t", None);
-        let id = reg
-            .create(params("sh", &["-c", "sleep 30 & echo parent_done"]))
-            .await
-            .unwrap();
+        #[cfg(windows)]
+        let command = params("start /B ping.exe -n 9 127.0.0.1 & echo parent_done", &[]);
+        #[cfg(unix)]
+        let command = params("sh", &["-c", "sleep 30 & echo parent_done"]);
+        let id = reg.create(command).await.unwrap();
         let exit = tokio::time::timeout(std::time::Duration::from_secs(5), reg.wait_for_exit(&id))
             .await
             .expect("exit must be reported once the direct child exits, not when the pipe closes")
