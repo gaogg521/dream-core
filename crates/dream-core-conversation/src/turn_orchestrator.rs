@@ -92,11 +92,91 @@ fn auto_queue_respects_scope_and_deduplicates_pairs() {
             "providerId":"b", "model":"one", "currentProviderOnly":restricted,
             "remaining":[{"providerId":"a","model":"one"},{"providerId":"b","model":"one"},
                 {"providerId":"prov_chan_x","model":"one"},{"providerId":"a","model":"two"}]
-        })).unwrap();
+        }))
+        .unwrap();
         let queue = plan.queue("a", "one");
         assert_eq!(queue.len(), if restricted { 1 } else { 2 });
         assert_eq!(queue.back().unwrap().model, "two");
     }
+}
+
+// Ephemeral, scoped by account and conversation. Never add a candidate
+// outside this turn's already validated Auto plan.
+type AutoKey = (String, String, String, String);
+#[derive(Default)]
+pub(crate) struct AutoCooldowns(std::sync::Mutex<std::collections::HashMap<AutoKey, std::time::Instant>>);
+
+impl AutoCooldowns {
+    fn failed(&self, key: AutoKey, code: Option<AgentErrorCode>) {
+        let seconds = match code {
+            Some(AgentErrorCode::UserLlmProviderModelNotFound | AgentErrorCode::UserLlmProviderUnsupportedModel) => 300,
+            _ => 60,
+        };
+        if let Ok(mut entries) = self.0.lock() {
+            let now = std::time::Instant::now();
+            entries.retain(|_, until| *until > now);
+            if entries.len() < 4096 {
+                entries.insert(key, now + std::time::Duration::from_secs(seconds));
+            }
+        }
+    }
+
+    fn promote(
+        &self,
+        key: AutoKey,
+        label: &str,
+        backups: &mut std::collections::VecDeque<AutoCandidate>,
+    ) -> Option<AutoCandidate> {
+        let mut entries = self.0.lock().ok()?;
+        let now = std::time::Instant::now();
+        entries.retain(|_, until| *until > now);
+        if entries.is_empty() {
+            return None;
+        }
+        let cooling = |c: &AutoCandidate| {
+            entries.contains_key(&(key.0.clone(), key.1.clone(), c.provider_id.clone(), c.model.clone()))
+        };
+        backups.make_contiguous().sort_by_key(&cooling);
+        if !entries.contains_key(&key) || cooling(backups.front()?) {
+            return None;
+        }
+        let next = backups.pop_front()?;
+        backups.push_back(AutoCandidate {
+            provider_id: key.2,
+            provider_name: label.to_owned(),
+            model: key.3,
+        });
+        Some(next)
+    }
+}
+
+fn auto_key(user: &str, conv: &str, model: &dream_core_common::ProviderWithModel) -> AutoKey {
+    (
+        user.to_owned(),
+        conv.to_owned(),
+        model.provider_id.clone(),
+        model.use_model.clone().unwrap_or_else(|| model.model.clone()),
+    )
+}
+
+#[test]
+fn cooldown_skips_only_failed_pairs_and_preserves_last_resort() {
+    let cache = AutoCooldowns::default();
+    let key = ("user".into(), "conv".into(), "a".into(), "model".into());
+    let mut queue = std::collections::VecDeque::from([AutoCandidate {
+        provider_id: "b".into(),
+        provider_name: "B".into(),
+        model: "model".into(),
+    }]);
+    cache.failed(key.clone(), Some(AgentErrorCode::UserLlmProviderModelNotFound));
+    let mut other = key.clone();
+    other.1 = "other".into();
+    assert!(cache.promote(other, "A", &mut queue).is_none());
+    assert_eq!(cache.promote(key.clone(), "A", &mut queue).unwrap().provider_id, "b");
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].provider_id, "a");
+    cache.0.lock().unwrap().insert(key.clone(), std::time::Instant::now());
+    assert!(cache.promote(key, "A", &mut queue).is_none());
 }
 
 pub(crate) fn can_switch_model(code: Option<AgentErrorCode>) -> bool {
@@ -184,6 +264,48 @@ struct TurnAttemptResult {
 }
 
 impl ConversationTurnOrchestrator {
+    async fn switch_auto_model(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        turn_id: &str,
+        model: &mut dream_core_common::ProviderWithModel,
+        provider_name: &mut String,
+        backup: AutoCandidate,
+    ) {
+        let next_name = if backup.provider_name.trim().is_empty() {
+            backup.provider_id.clone()
+        } else {
+            backup.provider_name
+        };
+        let message = format!(
+            "Auto · 已从 {}/{} 切换至 {}/{}",
+            provider_name,
+            model.use_model.as_deref().unwrap_or(&model.model),
+            next_name,
+            backup.model
+        );
+        *provider_name = next_name;
+        let tip = dream_core_db::models::MessageRow {
+            id: ConversationService::mint_msg_id(),
+            conversation_id: conv_id.to_owned(),
+            msg_id: None,
+            r#type: "tips".into(),
+            content: serde_json::json!({"type":"info","content":message}).to_string(),
+            position: Some("left".into()),
+            status: Some("finish".into()),
+            hidden: false,
+            created_at: now_ms(),
+            backend_turn_id: Some(turn_id.to_owned()),
+        };
+        if let Err(error) = self.service.insert_raw_message(user_id, &tip).await {
+            warn!(%error,"Could not report Auto fallback");
+        }
+        model.provider_id = backup.provider_id;
+        model.model = backup.model.clone();
+        model.use_model = Some(backup.model);
+    }
+
     pub fn new(service: ConversationService, task_manager: Arc<dyn IWorkerTaskManager>) -> Self {
         Self { service, task_manager }
     }
@@ -666,7 +788,29 @@ impl ConversationTurnOrchestrator {
             if !plan.primary_provider_name.trim().is_empty() {
                 provider_name = plan.primary_provider_name.clone();
             }
-            backups = plan.queue(&primary.provider_id, primary.use_model.as_deref().unwrap_or(&primary.model));
+            backups = plan.queue(
+                &primary.provider_id,
+                primary.use_model.as_deref().unwrap_or(&primary.model),
+            );
+        }
+        if !backups.is_empty()
+            && matches!(&input.build_options.context.kind, AgentSessionKind::DreamEngine(_))
+            && let Some(next) = self.service.auto_cooldowns.promote(
+                auto_key(&input.user_id, &conv_id, primary),
+                &provider_name,
+                &mut backups,
+            )
+        {
+            info!(conversation_id=%conv_id, turn_id=%turn_id, "Auto skipping recently unavailable model");
+            self.switch_auto_model(
+                &input.user_id,
+                &conv_id,
+                &turn_id,
+                &mut input.build_options.context.model,
+                &mut provider_name,
+                next,
+            )
+            .await;
         }
         let mut attempt_number = 0;
         let mut replayed = false;
@@ -720,6 +864,9 @@ impl ConversationTurnOrchestrator {
 
             let lifecycle = runtime_state.lifecycle_for(&conv_id);
             if !attempt_result.outcome.terminal.is_error() {
+                if let Ok(mut entries) = self.service.auto_cooldowns.0.lock() {
+                    entries.remove(&auto_key(&input.user_id, &conv_id, &input.build_options.context.model));
+                }
                 final_error_message = None;
                 final_error_code = None;
                 if replayed {
@@ -763,32 +910,12 @@ impl ConversationTurnOrchestrator {
             {
                 let model = &mut input.build_options.context.model;
                 info!(conversation_id=%conv_id,turn_id=%turn_id,backup=%backup.model,"Auto switching to fallback before visible output");
-                let next_name = if backup.provider_name.trim().is_empty() {
-                    backup.provider_id.clone()
-                } else {
-                    backup.provider_name
-                };
-                let message = format!("Auto · 已从 {}/{} 切换至 {}/{}", provider_name,
-                    model.use_model.as_deref().unwrap_or(&model.model), next_name, backup.model);
-                provider_name = next_name;
-                let tip=dream_core_db::models::MessageRow {
-                    id: ConversationService::mint_msg_id(),
-                    conversation_id: conv_id.clone(),
-                    msg_id: None,
-                    r#type: "tips".into(),
-                    content: serde_json::json!({"type":"info","content":message}).to_string(),
-                    position: Some("left".into()),
-                    status: Some("finish".into()),
-                    hidden: false,
-                    created_at: now_ms(),
-                    backend_turn_id: Some(turn_id.clone()),
-                };
-                if let Err(error) = self.service.insert_raw_message(&input.user_id, &tip).await {
-                    warn!(%error,"Could not report Auto fallback");
-                }
-                model.provider_id = backup.provider_id;
-                model.model = backup.model.clone();
-                model.use_model = Some(backup.model);
+                self.service.auto_cooldowns.failed(
+                    auto_key(&input.user_id, &conv_id, model),
+                    recovery_outcome.terminal.code(),
+                );
+                self.switch_auto_model(&input.user_id, &conv_id, &turn_id, model, &mut provider_name, backup)
+                    .await;
                 replay_started_at = Some(now_ms());
                 replayed = true;
                 continue;

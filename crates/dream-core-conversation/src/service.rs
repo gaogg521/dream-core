@@ -386,6 +386,8 @@ pub struct ConversationService {
     /// wraps it in a short timeout. `None` in personal builds.
     pub(crate) memory_context_provider: Arc<RwLock<Option<Arc<dyn crate::state::MemoryContextProvider>>>>,
 
+    pub(crate) auto_cooldowns: Arc<crate::turn_orchestrator::AutoCooldowns>,
+
     /// One background-stream watcher per LIVE Session instance (keyed by
     /// conversation id; value remembers the instance pointer so a rebuilt
     /// instance gets a fresh watcher). See `background_stream.rs` for why:
@@ -479,6 +481,7 @@ impl ConversationService {
             llm_trace_recorder: Arc::new(RwLock::new(None)),
             turn_memory_extractor: Arc::new(RwLock::new(None)),
             memory_context_provider: Arc::new(RwLock::new(None)),
+            auto_cooldowns: Default::default(),
             background_watchers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             session_delivery: Arc::new(crate::session_delivery::SessionDeliveryHub::new()),
 
