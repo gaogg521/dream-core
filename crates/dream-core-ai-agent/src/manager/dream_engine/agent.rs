@@ -392,6 +392,10 @@ impl DreamEngineAgentManager {
                         || note.starts_with("Stay in this conversation"))
             })
             .map_or(text, |(user_text, _)| user_text);
+        let query = crate::capability::memory_recall::recall_subject(query);
+        if query.is_empty() {
+            return content.to_owned();
+        }
         let normalized = query.to_ascii_lowercase();
         // A continuation has no new subject for either memory source.
         if matches!(

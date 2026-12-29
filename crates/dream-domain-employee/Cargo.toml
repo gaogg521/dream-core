@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+chrono.workspace = true
 dream-core-ai-agent.workspace = true
 dream-core-api-types.workspace = true
 dream-core-auth.workspace = true

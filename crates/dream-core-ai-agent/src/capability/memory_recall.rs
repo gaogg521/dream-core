@@ -59,8 +59,31 @@ pub enum Recalled {
     TimedOut,
 }
 
+/// The team scheduler wraps user instructions in a role prompt, mailbox and
+/// task board. Only the original instructions are a request for memory.
+/// Extract them before limiting the query length: the role alone can fill it.
+pub(crate) fn recall_subject(prompt: &str) -> &str {
+    const INSTRUCTIONS: &str = "## Original User Request and Boundaries\nThe following instructions were sent directly by the user for this run.";
+    const MAILBOX: &str = "## New Messages\n\n";
+    let Some((before, mailbox)) = prompt.rsplit_once(MAILBOX) else {
+        return prompt;
+    };
+    if !mailbox.contains("## Current Task Board Summary\n") || !mailbox.contains("). Proceed with your work.") {
+        return prompt;
+    }
+    // An autonomous wake may contain messages only from other agents.
+    before
+        .split_once(INSTRUCTIONS)
+        .and_then(|(_, body)| body.split_once("\n\n"))
+        .map_or("", |(_, request)| request.trim())
+}
+
 /// Ask for the memory relevant to one outgoing prompt.
 pub async fn recall_hits(recall: &dyn TurnMemoryRecall, user_id: &str, prompt: &str) -> Recalled {
+    let prompt = recall_subject(prompt);
+    if prompt.trim().is_empty() {
+        return Recalled::None;
+    }
     let query: String = prompt.chars().take(QUERY_MAX_CHARS).collect();
     match tokio::time::timeout(RECALL_TIMEOUT, recall.recall(user_id, &query)).await {
         Ok(hits) if !hits.is_empty() => Recalled::Hits(hits),

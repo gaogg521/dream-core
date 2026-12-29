@@ -121,50 +121,13 @@ fn short_id(prefix: &str) -> String {
     format!("{prefix}_{uuid}")
 }
 
-/// `MM/DD HH:mm` (UTC) — same run-conversation naming shape as the TS
-/// reference. The name is cosmetic; exact local-time parity is not
-/// load-bearing, so we avoid a chrono dependency.
+/// Employee conversation titles use the local clock on the host running Core.
 fn format_run_timestamp(now_ms_value: i64) -> String {
-    fn leap(y: i64) -> bool {
-        (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-    }
-    let secs = now_ms_value / 1000;
-    let mut rem_days = secs / 86_400;
-    let mut year = 1970i64;
-    loop {
-        let year_days = if leap(year) { 366 } else { 365 };
-        if rem_days < year_days {
-            break;
-        }
-        rem_days -= year_days;
-        year += 1;
-    }
-    let month_lengths = [
-        31,
-        if leap(year) { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut month = 1u32;
-    for len in month_lengths {
-        if rem_days < len {
-            break;
-        }
-        rem_days -= len;
-        month += 1;
-    }
-    let day = rem_days + 1;
-    let day_secs = secs % 86_400;
-    let (hour, minute) = (day_secs / 3600, (day_secs % 3600) / 60);
-    format!("{month:02}/{day:02} {hour:02}:{minute:02}")
+    chrono::DateTime::from_timestamp_millis(now_ms_value)
+        .unwrap_or_default()
+        .with_timezone(&chrono::Local)
+        .format("%m/%d %H:%M")
+        .to_string()
 }
 
 /// Prompt for a manual/cron run without a bound issue — mirrors the
@@ -3202,11 +3165,10 @@ mod tests {
     }
 
     #[test]
-    fn run_timestamp_shape() {
-        // 2026-07-05 01:30 UTC
-        let s = format_run_timestamp(1_783_474_200_000);
-        assert_eq!(s.len(), 11);
-        assert!(s.contains('/') && s.contains(':'));
+    fn run_timestamp_uses_host_local_time() {
+        use chrono::TimeZone;
+        let local = chrono::Local.with_ymd_and_hms(2026, 7, 5, 7, 30, 0).single().unwrap();
+        assert_eq!(format_run_timestamp(local.timestamp_millis()), "07/05 07:30");
     }
 
     #[test]

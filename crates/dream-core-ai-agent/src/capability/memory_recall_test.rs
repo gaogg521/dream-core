@@ -2,6 +2,24 @@ use std::time::Duration;
 
 use super::*;
 
+#[tokio::test]
+async fn team_wakes_recall_only_the_original_subject() {
+    let mailbox = "## New Messages\n\n- From `lead` [message]: 招聘安全主管\n\n## Current Task Board Summary\n\nYou are **editor** (role: teammate). Proceed with your work.\n";
+    let role = "user security lead ".repeat(300);
+    let prompt = format!(
+        "{role}\n\n## Original User Request and Boundaries\nThe following instructions were sent directly by the user for this run. They apply to every team member.\n\n把青松验收倒序\n\n{mailbox}"
+    );
+    assert_eq!(recall_subject(&prompt), "把青松验收倒序");
+    assert_eq!(
+        recall_subject("## New Messages\n\n我的项目"),
+        "## New Messages\n\n我的项目"
+    );
+    assert!(matches!(
+        recall_hits(&Fixed(vec!["unrelated".into()]), "user", mailbox).await,
+        Recalled::None
+    ));
+}
+
 struct Fixed(Vec<String>);
 
 #[async_trait::async_trait]
