@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.116](https://github.com/gaogg521/dream-core/compare/v0.1.115...v0.1.116) (2026-12-31)
+
+- Filter saved memories locally by semantic relevance and scope team recall to user instructions.
+- Switch Auto models immediately on initial provider failures, exhaust distinct backups, report switches and remember failures within the conversation.
+- Distinguish missing models from missing routes, use native Windows hook shells and local time for employee runs.
+
 ## [0.1.115](https://github.com/gaogg521/dream-core/compare/v0.1.114...v0.1.115) (2026-12-25)
 
 
